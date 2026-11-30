@@ -275,18 +275,21 @@
   };
 
   /* ---------------- 截圖（含畫記） ---------------- */
-  RT.captureFrame = function (video, shapes, pin, maxW) {
-    if (!video.videoWidth) return null;
+  // video 也可以是 <img>（Styleframe）；label = 定位點上的註記編號
+  RT.captureFrame = function (video, shapes, pin, maxW, label) {
+    var vw = video.videoWidth || video.naturalWidth, vh = video.videoHeight || video.naturalHeight;
+    if (!vw) return null;
     maxW = maxW || 480;
-    var scale = Math.min(1, maxW / video.videoWidth);
-    var w = Math.round(video.videoWidth * scale), h = Math.round(video.videoHeight * scale);
+    var scale = Math.min(1, maxW / vw);
+    var w = Math.round(vw * scale), h = Math.round(vh * scale);
     var c = document.createElement('canvas');
     c.width = w; c.height = h;
     var ctx = c.getContext('2d');
     try {
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); // 透明 PNG 不要變黑底
       ctx.drawImage(video, 0, 0, w, h);
       if (shapes && shapes.length) RT.drawShapes(ctx, shapes, w, h);
-      if (pin) RT.drawPin(ctx, pin.x * w, pin.y * h, Math.max(10, w / 40));
+      if (pin) RT.drawPin(ctx, pin.x * w, pin.y * h, Math.max(10, w / 40), label);
       return c.toDataURL('image/jpeg', 0.78);
     } catch (e) {
       return null; // 跨網域影片無法截圖

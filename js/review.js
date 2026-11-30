@@ -46,7 +46,9 @@
         <span class="title" title="${esc(project.name)}">${esc(project.name)}</span>
         <select id="verSel" title="切換版本">${data.versions.slice().reverse().map((v) => `<option value="${esc(v.id)}" ${v.id === vid ? 'selected' : ''}>${esc(v.label)}${v.remark ? '・' + esc(v.remark) : ''}</option>`).join('')}</select>
         ${statusSel}
+        <span class="fname ellipsis" id="fileLbl" title="${esc(version.fileName || '')}">${esc(version.fileName || '')}</span>
         <span class="sp"></span>
+        ${data.canDownload ? '<button class="btn sm" id="dlBtn" title="把這個版本的影片下載到本機（檔名與系統上顯示的相同）">⬇ 下載</button>' : ''}
         <button class="btn sm" id="srcBtn" title="更換或重新載入影片">影片來源</button>
         <button class="btn sm" id="cmpBtn" ${data.versions.length < 2 ? 'disabled title="需要兩個以上的版本"' : ''}>並排比對</button>
         <button class="btn sm" id="expBtn">匯出 ▾</button>
@@ -352,7 +354,18 @@
       }
       if (player.tainted) addWarn('此雲端連結不允許跨網域讀取，可以播放但無法自動截圖；註記仍會記錄畫記與時間碼。');
       loader.classList.add('hidden');
-      $('.pane-label', $('#paneA')).textContent = version.label + '・' + label;
+      if (src.url && version.url && !version.fileName) {
+        // 雲端連結：向 Google Drive 查真正的檔名，記錄到版本（顯示與下載用同一個名字）
+        const meta = await RT.driveMeta(version.url).catch(() => null);
+        if (meta && meta.name) {
+          version.fileName = meta.name;
+          if (meta.size) version.fileSize = Number(meta.size);
+          if (!isGuest) RT.call('saveVersion', { version: { id: vid, fileName: meta.name, fileSize: version.fileSize || '' } }).catch(() => {});
+        }
+      }
+      const shown = version.fileName || (src.file && src.file.name) || (version.url && RT.urlFileName ? RT.urlFileName(version.url) : '') || '';
+      $('#fileLbl').textContent = shown; $('#fileLbl').title = shown;
+      $('.pane-label', $('#paneA')).textContent = version.label + '・' + (src.url && version.fileName ? version.fileName : label);
       layout();
       const sel = S.sel && S.notes.find((n) => n.id === S.sel);
       player.seekFrame(sel ? sel.inFrame : 0);
@@ -523,14 +536,29 @@
       else S.draftFrame = null;
       updateComposerTC();
     });
+    const hasPin = (n) => n.pinX !== null && n.pinX !== undefined && n.pinX !== '';
     function updateOverlay() {
       const f = player.frame;
+      const covers = (n) => f >= n.inFrame && f <= Math.max(n.inFrame, n.outFrame);
       const n = S.sel && S.notes.find((x) => x.id === S.sel);
-      if (n && f >= n.inFrame && f <= Math.max(n.inFrame, n.outFrame)) annot.view = n.drawing || [], annot.viewPin = n.pinX !== null && n.pinX !== undefined ? { x: n.pinX, y: n.pinY } : null;
+      if (n && covers(n)) annot.view = n.drawing || [], annot.viewPin = hasPin(n) ? { x: n.pinX, y: n.pinY, label: numberOf(n), id: n.id } : null;
       else { annot.view = []; annot.viewPin = null; }
+      // 目前畫面上所有註記的編號定位點（點一下可選取該則註記）
+      annot.pins = player.loaded() ? filtered().filter((x) => hasPin(x) && covers(x)).map((x) => ({ x: x.pinX, y: x.pinY, label: numberOf(x), id: x.id })) : [];
+      annot.pinLabel = draftNumber();
       annot.draftHidden = S.draftFrame !== null && S.draftFrame !== f;
       annot.render();
     }
+    // 新註記送出後會拿到的編號（依時間碼排序）
+    function draftNumber() {
+      const inF = S.inF !== null ? S.inF : (S.draftFrame !== null ? S.draftFrame : player.frame);
+      return S.notes.filter((x) => x.inFrame <= inF).length + 1;
+    }
+    $('#paneA').addEventListener('click', (e) => {
+      if (S.drawMode) return;
+      const p = annot.hitPin(e.clientX, e.clientY);
+      if (p) selectNote(p.id, false);
+    });
 
     /* ---------------- 新增註記 ---------------- */
     function noteFrames() {
@@ -607,7 +635,7 @@
         try {
           player.pause();
           await seekAndWait(inF);
-          const thumb = RT.captureFrame(vA, annot.shapes, annot.pin, 480);
+          const thumb = RT.captureFrame(vA, annot.shapes, annot.pin, 480); // 截圖不寫編號：之後在前面插入註記，編號會變
           const res = await RT.call('saveNote', {
             note: {
               versionId: vid, inFrame: inF, outFrame: outF, text, drawing: annot.shapes.length ? annot.shapes : null,
@@ -958,6 +986,7 @@
       catch (er) { RT.fail(er); e.target.value = version.status; }
     };
     $('#srcBtn').onclick = () => { player.pause(); showLoader(); };
+    if ($('#dlBtn')) $('#dlBtn').onclick = () => { player.pause(); RT.downloadVersion(version, project); };
     $('#expBtn').onclick = (e) => {
       e.stopPropagation();
       const old = $('.rv-top .menu'); if (old) { old.remove(); return; }

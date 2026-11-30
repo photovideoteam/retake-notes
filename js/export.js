@@ -14,6 +14,7 @@
   }
 
   RT.noteTC = function (note, v, which) {
+    if (v.kind === 'frame') return which === 'out' ? '' : (v.frameDate || ''); // Styleframe 沒有時間碼，顯示日期
     var start = TC.tcToFrames(v.startTC || '00:00:00:00', v.fps, v.dropFrame);
     if (!isFinite(start)) start = 0;
     return TC.framesToTC(start + (which === 'out' ? note.outFrame : note.inFrame), v.fps, v.dropFrame);

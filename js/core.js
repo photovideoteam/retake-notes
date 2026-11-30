@@ -22,9 +22,10 @@ var RTCore = (function () {
 
   var SCHEMA = {
     Users: ['id', 'username', 'displayName', 'role', 'pinHash', 'salt', 'email', 'company', 'active', 'notify', 'createdAt', 'mustChangePin', 'createdBy'],
-    Projects: ['id', 'name', 'description', 'members', 'status', 'dueDate', 'watermark', 'createdAt', 'createdBy', 'updatedAt'],
+    Projects: ['id', 'name', 'description', 'members', 'status', 'dueDate', 'watermark', 'createdAt', 'createdBy', 'updatedAt', 'noDownload'],
+    // kind：空白＝影片版本、frame＝Styleframe（靜態圖）。Styleframe 用 frameDate 分頁，原檔／顯示用／縮圖存在 Files
     Versions: ['id', 'projectId', 'label', 'sourceType', 'fileName', 'fileSize', 'url', 'fps', 'dropFrame', 'startTC',
-      'durationFrames', 'width', 'height', 'status', 'createdAt', 'createdBy', 'remark'],
+      'durationFrames', 'width', 'height', 'status', 'createdAt', 'createdBy', 'remark', 'kind', 'frameDate', 'fileId', 'previewId', 'thumbId', 'mime'],
     Notes: ['id', 'projectId', 'versionId', 'inFrame', 'outFrame', 'text', 'drawing', 'pinX', 'pinY', 'thumbId', 'attachIds',
       'status', 'assignee', 'dueDate', 'internal', 'tags', 'mentions', 'author', 'createdAt', 'updatedAt', 'carriedFrom'],
     Replies: ['id', 'noteId', 'projectId', 'author', 'text', 'attachIds', 'statusChange', 'internal', 'createdAt'],
@@ -212,6 +213,15 @@ var RTCore = (function () {
       if (ctx.role === 'guest' && ctx.share.versionId && ctx.share.versionId !== v.id) return false;
       return true;
     }
+    function isFrame(v) { return !!v && v.kind === 'frame'; }
+    // 下載影片／Styleframe：內部人員（管理者、專案負責人、Acer 同事）可以；
+    // 廠商要專案允許下載、而且沒有開浮水印（下載的檔案沒有浮水印）；分享連結訪客不行
+    function canDownload(ctx, p) {
+      if (!ctx || !p) return false;
+      if (isStaff(ctx)) return true;
+      if (ctx.role === 'vendor') return !bool(p.noDownload) && !bool(p.watermark);
+      return false;
+    }
     function projectOrThrow(ctx, pid) {
       var p = get('Projects', pid);
       if (!canSeeProject(ctx, p)) throw err('找不到專案或沒有權限', 'PERM');
@@ -248,7 +258,7 @@ var RTCore = (function () {
       return {
         id: p.id, name: p.name, description: p.description, members: csv(p.members), status: p.status || '進行中',
         dueDate: p.dueDate, watermark: bool(p.watermark), createdAt: p.createdAt, createdBy: p.createdBy, updatedAt: p.updatedAt,
-        leads: leadNames(p)
+        leads: leadNames(p), allowDownload: !bool(p.noDownload)
       };
     }
     function versionOut(v) {
@@ -256,7 +266,8 @@ var RTCore = (function () {
         id: v.id, projectId: v.projectId, label: v.label, sourceType: v.sourceType || 'local', fileName: v.fileName,
         fileSize: num(v.fileSize), url: v.url, fps: num(v.fps, 24), dropFrame: bool(v.dropFrame), startTC: v.startTC || '00:00:00:00',
         durationFrames: num(v.durationFrames), width: num(v.width), height: num(v.height), status: v.status || '審閱中',
-        createdAt: v.createdAt, createdBy: v.createdBy, remark: v.remark
+        createdAt: v.createdAt, createdBy: v.createdBy, remark: v.remark,
+        kind: v.kind || 'video', frameDate: v.frameDate, fileId: v.fileId, previewId: v.previewId, thumbId: v.thumbId, mime: v.mime
       };
     }
     function noteOut(n) {
@@ -283,10 +294,11 @@ var RTCore = (function () {
     }
 
     /* ---------- 檔案 ---------- */
-    function saveFileData(ctx, projectId, dataUrl, name) {
+    function saveFileData(ctx, projectId, dataUrl, name, maxMB) {
       var m = /^data:([\w\/+.-]+);base64,(.+)$/.exec(str(dataUrl));
       if (!m) throw err('檔案格式錯誤');
-      if (m[2].length > 8 * 1024 * 1024) throw err('檔案太大（上限約 6MB）');
+      maxMB = maxMB || 6;
+      if (m[2].length * 0.75 > maxMB * 1024 * 1024) throw err('檔案太大（上限約 ' + maxMB + 'MB）');
       if (!/^image\//.test(m[1])) throw err('只接受圖片檔');
       var ref = env.files.save(m[1], m[2], str(name) || 'file');
       var f = insert('Files', { id: id('f'), projectId: projectId, name: name, mime: m[1], ref: ref, createdAt: now(), createdBy: ctx.username });
@@ -315,10 +327,11 @@ var RTCore = (function () {
       } catch (e) { /* 還沒有 Events 工作表（尚未重新執行 setup）時不影響主要動作 */ }
     }
     function noteLabel(n, v) {
+      if (isFrame(v)) return v.frameDate || '';
       return TC.framesToTC(TC.tcToFrames(v.startTC || '0', v.fps, bool(v.dropFrame)) + num(n.inFrame), num(v.fps, 24), bool(v.dropFrame));
     }
     function siteBase() { return env.siteUrl ? env.siteUrl.replace(/#.*$/, '') : ''; }
-    function link(v, noteId) { return siteBase() ? siteBase() + '#/r/' + v.id + (noteId ? '?note=' + noteId : '') : ''; }
+    function link(v, noteId) { return siteBase() ? siteBase() + (isFrame(v) ? '#/f/' : '#/r/') + v.id + (noteId ? '?note=' + noteId : '') : ''; }
 
     /* ---------- 系統設定值 ---------- */
     function metaGet(key) { var r = get('Meta', key); return r ? r.value : ''; }
@@ -375,10 +388,17 @@ var RTCore = (function () {
         if (!p || !canSeeProject(ctxU, p)) return;
         var d; try { d = JSON.parse(e.data || '{}'); } catch (x) { d = {}; }
         var P = projects[p.id];
-        if (!P) { P = projects[p.id] = { p: p, versions: [], notes: {}, noteOrder: [] }; order.push(p.id); }
+        if (!P) { P = projects[p.id] = { p: p, versions: [], frames: {}, frameDates: [], notes: {}, noteOrder: [] }; order.push(p.id); }
         if (e.type === 'version') {
           var v0 = get('Versions', e.versionId);
-          if (v0) P.versions.push({ v: v0, by: d.by, carried: d.carried });
+          if (!v0) return;
+          if (isFrame(v0)) { // Styleframe 依日期合併成一列
+            var fd = v0.frameDate || '';
+            if (!P.frames[fd]) { P.frames[fd] = { count: 0, by: {}, first: v0 }; P.frameDates.push(fd); }
+            P.frames[fd].count++; P.frames[fd].by[d.by || e.actor] = 1;
+            return;
+          }
+          P.versions.push({ v: v0, by: d.by, carried: d.carried });
           return;
         }
         var n = get('Notes', e.noteId);
@@ -409,7 +429,7 @@ var RTCore = (function () {
       });
       var html = [], text = [];
       var site = siteBase();
-      var groups = order.map(function (pid) { return projects[pid]; }).filter(function (P) { return P.versions.length || P.noteOrder.length; });
+      var groups = order.map(function (pid) { return projects[pid]; }).filter(function (P) { return P.versions.length || P.frameDates.length || P.noteOrder.length; });
       if (!groups.length) return null;
       groups.forEach(function (P) {
         var p = P.p;
@@ -420,6 +440,15 @@ var RTCore = (function () {
           var l = link(x.v);
           html.push('<div style="margin:0 0 6px;font-size:13px">🎬 新版本 <a href="' + escH(l) + '" style="color:#0a7ea4;font-weight:600">' + escH(x.v.label) + '</a>（' + escH(x.by) + '）' + (x.carried ? '，沿用 ' + x.carried + ' 則未解決註記' : '') + '</div>');
           text.push('  新版本 ' + x.v.label + '（' + x.by + '） ' + l);
+        });
+        P.frameDates.sort().forEach(function (fd) {
+          var F = P.frames[fd];
+          counts.items++;
+          var l = site ? site + '#/p/' + p.id + '?tab=sf&date=' + fd : '';
+          var who = Object.keys(F.by).join('、');
+          html.push('<div style="margin:0 0 6px;font-size:13px">🖼 新增 ' + F.count + ' 張 Styleframe（' + escH(fd) + '，' + escH(who) + '）' +
+            (l ? '　<a href="' + escH(l) + '" style="color:#0a7ea4;font-weight:600">開啟</a>' : '') + '</div>');
+          text.push('  新增 ' + F.count + ' 張 Styleframe（' + fd + '，' + who + '） ' + l);
         });
         var rows = P.noteOrder.map(function (nid) { return P.notes[nid]; });
         rows.forEach(function (N) { N.yours = N.assignedYou || N.mentionedYou || N.n.author === un || N.n.assignee === un; });
@@ -679,9 +708,10 @@ var RTCore = (function () {
       var versions = db.all('Versions');
       var list = db.all('Projects').filter(function (p) { return canSeeProject(ctx, p); }).map(function (p) {
         var o = projectOut(p);
-        var vs = versions.filter(function (v) { return v.projectId === p.id && canSeeVersion(ctx, v); });
+        var vs = versions.filter(function (v) { return v.projectId === p.id && !isFrame(v) && canSeeVersion(ctx, v); });
         vs.sort(function (a, b) { return a.createdAt < b.createdAt ? -1 : 1; });
         o.versionCount = vs.length;
+        o.frameCount = versions.filter(function (v) { return v.projectId === p.id && isFrame(v); }).length;
         o.latest = vs.length ? versionOut(vs[vs.length - 1]) : null;
         o.stats = stats(ctx, p.id);
         return o;
@@ -703,7 +733,7 @@ var RTCore = (function () {
         var p = get('Projects', n.projectId);
         var o = noteOut(n);
         o.drawing = null;
-        o.projectName = p.name; o.versionLabel = v.label; o.tc = noteLabel(n, v);
+        o.projectName = p.name; o.versionLabel = v.label; o.tc = noteLabel(n, v); o.kind = v.kind || 'video';
         tasks.push(o);
       });
       tasks.sort(function (a, b) { return (a.dueDate || '9999') < (b.dueDate || '9999') ? -1 : 1; });
@@ -712,14 +742,17 @@ var RTCore = (function () {
 
     A.getProject = function (req, ctx) {
       var p = projectOrThrow(ctx, str(req.id));
-      var vs = db.all('Versions').filter(function (v) { return v.projectId === p.id && canSeeVersion(ctx, v); });
-      vs.sort(function (a, b) { return a.createdAt < b.createdAt ? -1 : 1; });
+      var all = db.all('Versions').filter(function (v) { return v.projectId === p.id && canSeeVersion(ctx, v); });
+      all.sort(function (a, b) { return a.createdAt < b.createdAt ? -1 : 1; });
+      var withStats = function (v) { var o = versionOut(v); o.stats = stats(ctx, p.id, v.id); return o; };
       var out = {
         project: projectOut(p),
-        versions: vs.map(function (v) { var o = versionOut(v); o.stats = stats(ctx, p.id, v.id); return o; }),
+        versions: all.filter(function (v) { return !isFrame(v); }).map(withStats), // 影片版本
+        frames: all.filter(isFrame).map(withStats),                              // Styleframe
         people: peopleForProject(p),
         stats: stats(ctx, p.id),
-        canManage: canManage(ctx, p)
+        canManage: canManage(ctx, p),
+        canDownload: canDownload(ctx, p)
       };
       if (out.canManage) {
         out.shares = db.all('Shares').filter(function (s) { return s.projectId === p.id; }).map(function (s) { return shareOut(s); });
@@ -733,6 +766,27 @@ var RTCore = (function () {
       out.versionId = v.id;
       out.notes = A.listNotes({ versionId: v.id }, ctx).notes;
       return out;
+    };
+
+    /* Styleframe 審閱頁：這張圖、同專案所有 Styleframe（切換上一張／下一張）、註記 */
+    A.getFrame = function (req, ctx) {
+      var v = versionOrThrow(ctx, str(req.id));
+      if (!isFrame(v)) throw err('這不是 Styleframe');
+      var out = A.getProject({ id: v.projectId }, ctx);
+      out.frameId = v.id;
+      out.notes = A.listNotes({ versionId: v.id }, ctx).notes;
+      delete out.shares;
+      return out;
+    };
+
+    /* 下載 Styleframe 原始檔（存在系統雲端硬碟資料夾裡的） */
+    A.getOriginal = function (req, ctx) {
+      var v = versionOrThrow(ctx, str(req.id));
+      var p = get('Projects', v.projectId);
+      if (!canDownload(ctx, p)) throw err('你沒有下載這個專案檔案的權限', 'PERM');
+      var f = v.fileId && get('Files', v.fileId);
+      if (!f) throw err('系統沒有存放這個檔案的原始檔');
+      return { dataUrl: 'data:' + f.mime + ';base64,' + env.files.get(f.ref), name: v.fileName || f.name };
     };
 
     A.saveProject = function (req, ctx) {
@@ -758,7 +812,7 @@ var RTCore = (function () {
       var patch = {
         name: name, description: str(d.description), members: members.join(','),
         status: PROJECT_STATUS.indexOf(d.status) >= 0 ? d.status : '進行中', dueDate: str(d.dueDate),
-        watermark: d.watermark ? 'TRUE' : '', updatedAt: now()
+        watermark: d.watermark ? 'TRUE' : '', noDownload: d.allowDownload === false ? 'TRUE' : '', updatedAt: now()
       };
       var p;
       if (existing) {
@@ -816,6 +870,10 @@ var RTCore = (function () {
         patch.status = d.status;
       }
       if (patch.url && !/^https:\/\//i.test(patch.url) && !/^[\w.\/-]+$/.test(patch.url)) throw err('雲端連結需為 https:// 開頭');
+      if (d.frameDate !== undefined) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(str(d.frameDate))) throw err('日期格式應為 YYYY-MM-DD');
+        patch.frameDate = str(d.frameDate);
+      }
       var APPROVE_ERR = '只有管理者或此專案的負責人可以核准版本';
       var v;
       if (d.id) {
@@ -825,10 +883,30 @@ var RTCore = (function () {
       } else {
         var p = projectOrThrow(ctx, str(d.projectId));
         if (patch.status === '已核准' && !canManage(ctx, p)) throw err(APPROVE_ERR, 'PERM');
-        var count = db.all('Versions').filter(function (x) { return x.projectId === p.id; }).length;
+        var frame = d.kind === 'frame';
         patch.id = id('v'); patch.projectId = p.id; patch.createdAt = now(); patch.createdBy = ctx.username;
-        patch.label = patch.label || ('v' + (count + 1));
         patch.status = patch.status || '審閱中';
+        if (frame) {
+          // Styleframe：原檔（下載用）、顯示用（縮小）、縮圖；雲端連結的圖只存縮圖
+          patch.kind = 'frame';
+          patch.frameDate = patch.frameDate || today();
+          patch.fileName = str(d.fileName).trim() || 'styleframe';
+          patch.label = patch.label || patch.fileName;
+          patch.sourceType = patch.url ? 'url' : 'local';
+          if (!patch.url && !d.originalData) throw err('請選擇圖片檔或貼上雲端連結');
+          if (d.originalData) {
+            patch.fileId = saveFileData(ctx, p.id, d.originalData, patch.fileName, 25);
+            patch.mime = (/^data:([\w\/+.-]+);/.exec(str(d.originalData)) || [])[1] || '';
+            patch.previewId = d.previewData ? saveFileData(ctx, p.id, d.previewData, 'preview_' + patch.fileName + '.jpg', 8) : patch.fileId;
+          }
+          if (d.thumbData) patch.thumbId = saveFileData(ctx, p.id, d.thumbData, 'thumb_' + patch.fileName + '.jpg', 2);
+          v = insert('Versions', patch);
+          touchProject(p.id);
+          logEvent(ctx, 'version', p, v, null, { frame: true });
+          return { version: versionOut(v) };
+        }
+        var count = db.all('Versions').filter(function (x) { return x.projectId === p.id && !isFrame(x); }).length;
+        patch.label = patch.label || ('v' + (count + 1));
         patch.fps = patch.fps || '24';
         patch.startTC = patch.startTC || '00:00:00:00';
         v = insert('Versions', patch);
@@ -859,6 +937,13 @@ var RTCore = (function () {
       var v = versionOrThrow(ctx, str(req.id));
       manageOrThrow(ctx, get('Projects', v.projectId));
       db.all('Notes').filter(function (n) { return n.versionId === v.id; }).forEach(function (n) { removeNote(n); });
+      // Styleframe 的原檔、顯示用圖、縮圖一起移到垃圾桶
+      [v.fileId, v.previewId, v.thumbId].filter(function (x, i, a) { return x && a.indexOf(x) === i; }).forEach(function (fid) {
+        var f = get('Files', fid);
+        if (!f) return;
+        if (env.files && env.files.remove && f.ref) { try { env.files.remove(f.ref); } catch (e) { /* 已不存在 */ } }
+        db.remove('Files', f.id);
+      });
       db.remove('Versions', v.id);
       return {};
     };

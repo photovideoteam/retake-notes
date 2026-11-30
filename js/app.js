@@ -7,7 +7,7 @@
 
   /* ================= 版本 ================= */
   // 每次發佈新功能時更新這裡（同時記得更新 index.html 的 ?v=）
-  RT.VERSION = '1.5.0';
+  RT.VERSION = '1.6.0';
 
   /* 標題列品牌：Acer logo ｜ 系統名稱 ＋ 版本 */
   RT.brandHTML = function (href) {
@@ -278,14 +278,16 @@
     if (!RT.session) return pageLogin();
     if (RT.isGuest()) {
       if (page === 'r' && parts[1]) return RT.pageReview(parts[1], q);
-      if (page === 'p' && parts[1] === RT.session.share.projectId) return pageProject(parts[1]);
+      if (page === 'f' && parts[1]) return RT.pageFrame(parts[1], q);
+      if (page === 'p' && parts[1] === RT.session.share.projectId) return pageProject(parts[1], q);
       return guestHome();
     }
     if (RT.needsPinChange()) return pageForcePin();
     if (RT.isAdmin()) setTimeout(maybeAskChangelog, 900);
     try {
-      if (page === 'p' && parts[1]) return await pageProject(parts[1]);
+      if (page === 'p' && parts[1]) return await pageProject(parts[1], q);
       if (page === 'r' && parts[1]) return await RT.pageReview(parts[1], q);
+      if (page === 'f' && parts[1]) return await RT.pageFrame(parts[1], q);
       if (page === 'admin' && RT.canManageUsers()) return await pageAdmin();
       if (page === 'changelog') return await pageChangelog();
       return await pageProjects();
@@ -373,7 +375,7 @@
         <div class="tile"><div class="k">指派給我／提到我</div><div class="v">${tk.tasks.length}</div></div>
       </div>
       ${tk.tasks.length ? `<div class="section"><div class="row"><h2>我的待辦</h2></div><div class="tasks card" style="padding:4px 12px">
-        ${tk.tasks.slice(0, 12).map((t) => `<div class="task" data-href="#/r/${esc(t.versionId)}?note=${esc(t.id)}">
+        ${tk.tasks.slice(0, 12).map((t) => `<div class="task" data-href="#/${t.kind === 'frame' ? 'f' : 'r'}/${esc(t.versionId)}?note=${esc(t.id)}">
           <div class="mono dim" style="font-size:12.5px">${esc(t.projectName)}<br>${esc(t.versionLabel)} ${esc(t.tc)}</div>
           <div class="t">${esc(t.text)}</div>
           <div class="row">${t.dueDate ? `<span class="${t.dueDate < today ? 'overdue' : 'dim'}" style="font-size:12px">${esc(t.dueDate)}</span>` : ''}${RT.statusPill(t.status)}</div>
@@ -428,7 +430,8 @@
         ${leadField}
         <div class="field"><span>參與的成員（Acer 同事與廠商；只有勾選的人看得到此專案，管理者一律看得到${RT.isLead() ? '，你自己會自動加入' : ''}）</span>
           <div class="row wrap" style="gap:6px 16px">${others.length ? others.map(box).join('') : '<span class="dim">尚未建立 Acer 同事或廠商帳號，請到「帳號管理」新增。</span>'}</div></div>
-        <label class="chk"><input type="checkbox" name="watermark" ${p && p.watermark ? 'checked' : ''}> 廠商與訪客觀看時顯示浮水印（姓名＋日期）</label>`,
+        <label class="chk"><input type="checkbox" name="watermark" ${p && p.watermark ? 'checked' : ''}> 廠商與訪客觀看時顯示浮水印（姓名＋日期）</label>
+        <label class="chk" style="margin-top:6px"><input type="checkbox" name="allowDownload" ${!p || p.allowDownload !== false ? 'checked' : ''}> 廠商可以下載影片與 Styleframe（開啟浮水印時廠商一律不能下載；管理者、專案負責人、Acer 同事一律可以下載，訪客不能下載）</label>`,
       okText: p ? '儲存' : '建立',
       extraFoot: p && RT.isAdmin() ? '<button class="btn danger" type="button" data-delproj>刪除專案</button>' : '',
       onOpen: (m, close) => {
@@ -440,7 +443,8 @@
           project: {
             id: p ? p.id : '', name: $('[name=name]', m).value, description: $('[name=description]', m).value,
             status: $('[name=status]', m).value, dueDate: $('[name=dueDate]', m).value,
-            members: $$('[name=m]:checked', m).map((c) => c.value), watermark: $('[name=watermark]', m).checked
+            members: $$('[name=m]:checked', m).map((c) => c.value), watermark: $('[name=watermark]', m).checked,
+            allowDownload: $('[name=allowDownload]', m).checked
           }
         });
         RT.toast(p ? '專案已儲存' : '專案已建立', 'ok');
@@ -477,10 +481,17 @@
   }
 
   /* ================= 專案頁 ================= */
-  async function pageProject(id) {
+  async function pageProject(id, q) {
+    q = q || {};
     const main = RT.shell('projects', '<div class="page"><div class="dim">載入中…</div></div>');
     const data = await RT.call('getProject', { id });
-    const p = data.project, versions = data.versions;
+    const p = data.project, versions = data.versions, frames = data.frames || [];
+    let tab = q.tab === 'sf' || (!q.tab && !versions.length && frames.length) ? 'sf' : 'video';
+    // 切換分頁／日期只改網址，不重新載入頁面
+    const setQuery = (o) => {
+      const qs = Object.keys(o).filter((k) => o[k]).map((k) => k + '=' + encodeURIComponent(o[k])).join('&');
+      history.replaceState(null, '', '#/p/' + p.id + (qs ? '?' + qs : ''));
+    };
     RT.currentProject = data;
     document.title = p.name + ' — ' + (cfg.SITE_NAME || 'Retake Notes');
     const canAddVersion = !RT.isGuest();
@@ -500,7 +511,6 @@
           <button class="btn" id="expXlsx">匯出 Excel</button>
           <button class="btn" id="expPdf">匯出 PDF</button>
           ${canManage ? '<button class="btn" id="editProject">專案設定</button>' : ''}
-          ${canAddVersion ? '<button class="btn primary" id="addVersion">＋ 新增版本</button>' : ''}
         </div>
       </div>
       <div class="tiles">
@@ -511,7 +521,12 @@
       <div style="margin-top:12px">${RT.progressBar(data.stats)}</div>
       ${RT.isGuest() ? '' : `<div class="chips" style="margin-top:12px"><span class="dim" style="font-size:12.5px">成員：</span>${data.people.map((x) => `<span class="chip">${esc(x.displayName)}${x.role !== 'vendor' ? ' · ' + RT.roleLabel(x.role) : x.company ? ' · ' + esc(x.company) : ''}</span>`).join('')}</div>`}
 
-      <div class="section"><div class="row"><h2>版本</h2><span class="dim" style="font-size:12.5px">由新到舊</span></div>
+      <div class="ptabs" id="ptabs">
+        <button data-ptab="video" class="${tab === 'video' ? 'on' : ''}">影片版本 <span class="cnt">${versions.length}</span></button>
+        <button data-ptab="sf" class="${tab === 'sf' ? 'on' : ''}">Styleframe <span class="cnt">${frames.length}</span></button>
+      </div>
+      <div class="section ptab-pane ${tab === 'sf' ? 'hidden' : ''}" data-ppane="video" style="margin-top:14px"><div class="row"><span class="dim" style="font-size:12.5px">由新到舊</span><span class="sp"></span>
+          ${canAddVersion ? '<button class="btn primary" id="addVersion">＋ 新增版本</button>' : ''}</div>
         ${versions.length ? `<div class="card table-wrap" style="padding:0"><table class="table">
           <thead><tr><th>版本</th><th>影片來源</th><th>規格</th><th>狀態</th><th style="min-width:160px">註記進度</th><th>建立</th><th></th></tr></thead>
           <tbody>${versions.slice().reverse().map((v) => `<tr class="click" data-href="#/r/${esc(v.id)}">
@@ -526,12 +541,13 @@
               ${canManage ? `<button class="btn sm ghost danger" data-delv="${esc(v.id)}">刪除</button>` : ''}</td>
           </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${canAddVersion ? '還沒有版本。按「新增版本」選擇本機影片或貼上雲端連結。' : '還沒有版本。'}</div>`}
       </div>
+      <div class="section ptab-pane ${tab === 'sf' ? '' : 'hidden'}" data-ppane="sf" id="sfPane" style="margin-top:14px"></div>
       ${canManage ? `<div class="section"><div class="row"><h2>免帳號分享連結</h2><span class="sp"></span><button class="btn sm" id="addShare">＋ 建立分享連結</button></div>
         ${data.shares.length ? `<div class="card table-wrap" style="padding:0"><table class="table"><thead><tr><th>名稱</th><th>範圍</th><th>權限</th><th>到期</th><th>狀態</th><th></th></tr></thead><tbody>
           ${data.shares.slice().reverse().map((s) => {
             const v = versions.find((x) => x.id === s.versionId);
             const expired = s.expires && s.expires < today;
-            return `<tr><td>${esc(s.label)}${s.hasPass ? ' 🔒' : ''}</td><td>${v ? esc(v.label) : '整個專案'}</td><td>${s.canComment ? '可留言' : '僅檢視'}</td>
+            return `<tr><td>${esc(s.label)}${s.hasPass ? ' 🔒' : ''}</td><td>${v ? esc(v.label) : s.versionId ? 'Styleframe' : '整個專案'}</td><td>${s.canComment ? '可留言' : '僅檢視'}</td>
               <td>${esc(s.expires || '不限')}</td><td>${!s.active ? '<span class="dim">已停用</span>' : expired ? '<span class="overdue">已過期</span>' : '<span style="color:var(--ok)">有效</span>'}</td>
               <td style="white-space:nowrap">${s.active ? `<button class="btn sm" data-copy="${esc(s.id)}">複製連結</button> <button class="btn sm ghost danger" data-revoke="${esc(s.id)}">停用</button>` : ''}</td></tr>`;
           }).join('')}</tbody></table></div>` : '<div class="empty">沒有分享連結。分享連結可以讓沒有帳號的人檢視（或留言）指定版本。</div>'}
@@ -564,6 +580,15 @@
       }
       if (t.dataset.href && t.tagName !== 'BUTTON') location.hash = t.dataset.href;
     });
+    RT.renderFrameTab($('#sfPane'), data, q, { setQuery });
+    $('#ptabs').onclick = (e) => {
+      const b = e.target.closest('[data-ptab]');
+      if (!b) return;
+      tab = b.dataset.ptab;
+      $$('[data-ptab]').forEach((x) => x.classList.toggle('on', x === b));
+      $$('[data-ppane]').forEach((x) => x.classList.toggle('hidden', x.dataset.ppane !== tab));
+      setQuery(tab === 'sf' ? { tab: 'sf', date: q.date } : {});
+    };
     if ($('#editProject')) $('#editProject').onclick = () => projectModal(p);
     if ($('#addVersion')) $('#addVersion').onclick = () => versionModal(data, null);
     if ($('#addShare')) $('#addShare').onclick = () => shareModal(data);
@@ -574,22 +599,27 @@
   function shareUrl(id) { return location.href.replace(/#.*$/, '') + '#/s/' + id; }
 
   RT.exportDialog = function (data, kind, preselectVersion) {
-    const versions = data.versions;
-    if (!versions.length) { RT.toast('還沒有版本可以匯出'); return; }
+    const versions = data.versions, frames = (data.frames || []).slice().sort((a, b) => (a.frameDate + a.createdAt < b.frameDate + b.createdAt ? -1 : 1));
+    if (!versions.length && !frames.length) { RT.toast('還沒有版本可以匯出'); return; }
+    const fdates = [...new Set(frames.map((f) => f.frameDate))].sort().reverse();
     RT.modal({
       title: kind === 'pdf' ? '匯出 PDF' : '匯出 Excel',
-      body: `<label class="field"><span>範圍</span><select name="scope"><option value="">所有版本</option>
-          ${versions.slice().reverse().map((v) => `<option value="${esc(v.id)}" ${v.id === preselectVersion ? 'selected' : ''}>${esc(v.label)}</option>`).join('')}</select></label>
+      body: `<label class="field"><span>範圍</span><select name="scope">${versions.length ? '<option value="">所有影片版本</option>' : ''}
+          ${versions.slice().reverse().map((v) => `<option value="${esc(v.id)}" ${v.id === preselectVersion ? 'selected' : ''}>${esc(v.label)}</option>`).join('')}
+          ${frames.length ? `<option value="sf:" ${preselectVersion === 'sf' ? 'selected' : ''}>所有 Styleframe</option>${fdates.map((d) => `<option value="sf:${esc(d)}">Styleframe ${esc(d)}</option>`).join('')}` : ''}</select></label>
         <label class="field"><span>註記狀態</span><select name="st"><option value="">全部</option><option value="open">只匯出未完成（排除已確認／不修改）</option></select></label>
         ${kind === 'pdf' ? '<p class="dim" style="font-size:12.5px;margin:0">會開啟列印視窗，請在「目的地」選擇「另存為 PDF」。</p>' : '<label class="chk"><input type="checkbox" name="thumbs" checked> 包含截圖</label>'}`,
       okText: '匯出',
       onOk: async (m) => {
         const vid = $('[name=scope]', m).value;
         const st = $('[name=st]', m).value;
-        const res = await RT.call('listNotes', vid ? { versionId: vid } : { projectId: data.project.id });
-        let notes = res.notes;
+        const sf = vid.indexOf('sf:') === 0;
+        const vs = sf ? frames.filter((f) => !vid.slice(3) || f.frameDate === vid.slice(3)) : vid ? versions.filter((v) => v.id === vid) : versions;
+        if (!vs.length) throw new Error('沒有可以匯出的項目');
+        const res = await RT.call('listNotes', vid && !sf ? { versionId: vid } : { projectId: data.project.id });
+        const ids = new Set(vs.map((v) => v.id));
+        let notes = res.notes.filter((n) => ids.has(n.versionId)); // 影片與 Styleframe 分開匯出
         if (st === 'open') notes = notes.filter((n) => !RTCore.NOTE_DONE.includes(n.status));
-        const vs = vid ? versions.filter((v) => v.id === vid) : versions;
         const opts = { project: data.project, versions: vs, notes, people: data.people, user: RT.user(), includeThumbs: kind === 'pdf' || $('[name=thumbs]', m).checked };
         if (kind === 'pdf') await RT.exportPdf(opts);
         else { await RT.exportExcel(opts); RT.toast('Excel 已下載', 'ok'); }
@@ -685,6 +715,10 @@
           const url = $('[name=url]', m).value.trim();
           if (!/^https:\/\//i.test(url)) throw new Error('請貼上 https:// 開頭的雲端連結');
           ver.url = url;
+          // 檔名從 Google Drive 讀取（顯示與下載用同一個名字）；讀不到時保留原記錄，審閱頁開啟時會再試
+          const meta = await RT.driveMeta(url).catch(() => null);
+          if (meta && meta.name) { ver.fileName = meta.name; ver.fileSize = Number(meta.size) || ''; }
+          else if (!v || v.url !== url) { ver.fileName = ''; ver.fileSize = ''; }
         } else {
           ver.url = '';
           if (chosenFile) { ver.fileName = chosenFile.name; ver.fileSize = chosenFile.size; }

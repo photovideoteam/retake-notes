@@ -5,18 +5,31 @@
 
   function r4(n) { return Math.round(n * 10000) / 10000; }
 
-  RT.drawPin = function (ctx, x, y, size) {
+  // 定位點：有 label（註記編號）時在水滴裡寫數字，沒有就畫白點；dim = 未選取的其他註記
+  RT.drawPin = function (ctx, x, y, size, label, opt) {
+    opt = opt || {};
+    label = label === undefined || label === null || label === '' ? '' : String(label);
+    if (label) size *= label.length > 2 ? 1.35 : 1.18;
     ctx.save();
-    ctx.fillStyle = '#ff3b6b';
+    if (opt.dim) ctx.globalAlpha = 0.72;
+    ctx.fillStyle = opt.color || '#ff3b6b';
     ctx.strokeStyle = '#fff';
-    ctx.lineWidth = Math.max(1.5, size / 7);
+    ctx.lineWidth = Math.max(1.5, size / (opt.sel ? 4.5 : 7));
+    ctx.shadowColor = 'rgba(0,0,0,.4)'; ctx.shadowBlur = size / 3;
     ctx.beginPath();
     ctx.moveTo(x, y);
     ctx.bezierCurveTo(x - size * 0.9, y - size * 1.1, x - size * 0.7, y - size * 2.2, x, y - size * 2.2);
     ctx.bezierCurveTo(x + size * 0.7, y - size * 2.2, x + size * 0.9, y - size * 1.1, x, y);
     ctx.fill(); ctx.stroke();
+    ctx.shadowBlur = 0;
     ctx.fillStyle = '#fff';
-    ctx.beginPath(); ctx.arc(x, y - size * 1.45, size * 0.32, 0, Math.PI * 2); ctx.fill();
+    if (label) {
+      ctx.font = '700 ' + Math.round(size * (label.length > 2 ? 0.72 : 0.9)) + 'px Arial, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(label, x, y - size * 1.42);
+    } else {
+      ctx.beginPath(); ctx.arc(x, y - size * 1.45, size * 0.32, 0, Math.PI * 2); ctx.fill();
+    }
     ctx.restore();
   };
 
@@ -64,7 +77,9 @@
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.view = [];          // 目前選取註記的畫記（唯讀）
-    this.viewPin = null;
+    this.viewPin = null;     // {x, y, label}
+    this.pins = [];          // 其他註記的編號定位點 [{x, y, label, id}]（唯讀，可點選）
+    this.pinLabel = '';      // 正在新增的定位點要顯示的編號
     this.shapes = [];        // 正在編輯的畫記
     this.redoStack = [];
     this.pin = null;
@@ -143,13 +158,32 @@
   Annotator.prototype.clear = function () { this.shapes = []; this.redoStack = []; this.pin = null; this.render(); this.emit('change'); };
   Annotator.prototype.hasDraft = function () { return this.shapes.length > 0 || !!this.pin; };
   Annotator.prototype.render = function () {
-    var c = this.canvas, ctx = this.ctx;
+    var c = this.canvas, ctx = this.ctx, s = 9 * (window.devicePixelRatio || 1);
+    var vp = this.viewPin;
     ctx.clearRect(0, 0, c.width, c.height);
+    (this.pins || []).forEach(function (p) {
+      if (vp && p.id && p.id === vp.id) return;
+      RT.drawPin(ctx, p.x * c.width, p.y * c.height, s, p.label, { dim: true });
+    });
     RT.drawShapes(ctx, this.view, c.width, c.height);
-    if (this.viewPin) RT.drawPin(ctx, this.viewPin.x * c.width, this.viewPin.y * c.height, 9 * (window.devicePixelRatio || 1));
+    if (vp) RT.drawPin(ctx, vp.x * c.width, vp.y * c.height, s, vp.label, { sel: true });
     if (this.draftHidden) return;
     RT.drawShapes(ctx, this.shapes, c.width, c.height);
-    if (this.pin) RT.drawPin(ctx, this.pin.x * c.width, this.pin.y * c.height, 9 * (window.devicePixelRatio || 1));
+    if (this.pin) RT.drawPin(ctx, this.pin.x * c.width, this.pin.y * c.height, s, this.pinLabel, { color: '#ff8a00' });
+  };
+  // 點到哪個編號定位點（clientX/Y → pins 裡的項目），沒點到回傳 null
+  Annotator.prototype.hitPin = function (clientX, clientY) {
+    var r = this.canvas.getBoundingClientRect();
+    if (!r.width) return null;
+    var all = (this.pins || []).slice();
+    if (this.viewPin) all.push(this.viewPin);
+    var best = null, bestD = 1e9;
+    all.forEach(function (p) {
+      var px = r.left + p.x * r.width, py = r.top + p.y * r.height - 15; // 水滴中心在點的上方
+      var d = Math.hypot(clientX - px, clientY - py);
+      if (d < 16 && d < bestD) { best = p; bestD = d; }
+    });
+    return best;
   };
 
   RT.Annotator = Annotator;
