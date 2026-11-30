@@ -112,7 +112,14 @@
         },
         remove: function (ref) { localStorage.removeItem('rt_file_' + ref); }
       },
-      mail: function (to, subject, body) { console.info('[試用模式 Email] →', to, '\n', subject, '\n', body); },
+      mail: function (to, subject, body, html) {
+        console.info('[試用模式 Email] →', to, '\n', subject, '\n', body);
+        try { // 保留最近 20 封，方便測試時檢查
+          var box = JSON.parse(localStorage.getItem('rt_demo_mail') || '[]');
+          box.unshift({ to: to, subject: subject, body: body, html: html || '', at: new Date().toISOString() });
+          localStorage.setItem('rt_demo_mail', JSON.stringify(box.slice(0, 20)));
+        } catch (e) { /* 略過 */ }
+      },
       siteUrl: location.href.replace(/#.*$/, '')
     };
   }
@@ -144,8 +151,16 @@
   }
 
   RT.resetDemo = function () {
-    Object.keys(localStorage).forEach(function (k) { if (/^rt_(demo_db|cache_|file_)/.test(k)) localStorage.removeItem(k); });
+    Object.keys(localStorage).forEach(function (k) { if (/^rt_(demo_db|demo_mail|cache_|file_)/.test(k)) localStorage.removeItem(k); });
     localCore = null;
+  };
+  // 試用模式沒有排程：用這個手動跑一次每日摘要（正式版由 Apps Script 每天 18:30 執行）
+  RT.demoRunDigest = function (force) {
+    if (!RT.isDemo) throw new Error('只能在試用模式使用');
+    var c = getLocalCore();
+    var res = c.runDigest({ force: !!force });
+    c.pruneEvents();
+    return res;
   };
 
   /* ---------------- 呼叫 ---------------- */

@@ -7,7 +7,7 @@
 
   /* ================= 版本 ================= */
   // 每次發佈新功能時更新這裡（同時記得更新 index.html 的 ?v=）
-  RT.VERSION = '1.4.1';
+  RT.VERSION = '1.5.0';
 
   /* 標題列品牌：Acer logo ｜ 系統名稱 ＋ 版本 */
   RT.brandHTML = function (href) {
@@ -186,7 +186,7 @@
       if (old) { old.remove(); return; }
       const menu = RT.el(`<div class="menu">
         <div class="dim" style="padding:6px 10px;font-size:12px">${esc(u.username)}・${esc(RT.roleLabel(u.role))}</div>
-        ${RT.isGuest() ? '' : '<button data-a="pin">變更 PIN</button>'}
+        ${RT.isGuest() ? '' : '<button data-a="pin">變更 PIN</button><button data-a="log">更新紀錄</button>'}
         ${RT.isDemo && RT.isAdmin() ? '<button data-a="reset">清除試用資料</button>' : ''}
         <button data-a="logout">登出</button>
         <div class="dim mono" style="padding:6px 10px 4px;font-size:11px;border-top:1px solid var(--line);margin-top:4px">${esc(cfg.SITE_NAME || 'Retake Notes')} v${RT.VERSION}</div></div>`);
@@ -196,6 +196,7 @@
         menu.remove();
         if (a === 'logout') RT.logout();
         if (a === 'pin') changePinModal();
+        if (a === 'log') location.hash = '#/changelog';
         if (a === 'reset') RT.confirm('清除這台電腦上所有試用模式的資料？', '清除', true).then((ok) => { if (ok) { RT.resetDemo(); RT.saveSession(null); location.hash = '#/login'; location.reload(); } });
       };
       setTimeout(() => document.addEventListener('click', () => menu.remove(), { once: true }));
@@ -281,10 +282,12 @@
       return guestHome();
     }
     if (RT.needsPinChange()) return pageForcePin();
+    if (RT.isAdmin()) setTimeout(maybeAskChangelog, 900);
     try {
       if (page === 'p' && parts[1]) return await pageProject(parts[1]);
       if (page === 'r' && parts[1]) return await RT.pageReview(parts[1], q);
       if (page === 'admin' && RT.canManageUsers()) return await pageAdmin();
+      if (page === 'changelog') return await pageChangelog();
       return await pageProjects();
     } catch (e) { RT.fail(e); }
   }
@@ -738,14 +741,163 @@
     main.innerHTML = `<div class="page">
       <div class="pagehead"><div class="grow"><h1>帳號管理</h1><div class="muted" style="font-size:13px">${intro}新帳號第一次登入、或你重設 PIN 之後，對方必須先改成自己的 PIN。</div></div>
         <button class="btn primary" id="addUser">＋ 新增帳號</button></div>
-      <div class="card table-wrap" style="padding:0"><table class="table"><thead><tr><th>帳號</th><th>顯示名稱</th><th>角色</th><th>公司</th><th>Email</th><th>通知</th><th>狀態</th><th></th></tr></thead>
+      <div class="card table-wrap" style="padding:0"><table class="table"><thead><tr><th>帳號</th><th>顯示名稱</th><th>角色</th><th>公司</th><th>Email</th><th title="每日摘要 Email">摘要</th><th>狀態</th><th></th></tr></thead>
       <tbody>${users.length ? '' : '<tr><td colspan="8" class="dim" style="text-align:center;padding:18px">還沒有帳號，按右上角「新增帳號」。</td></tr>'}${users.map((u) => `<tr class="click" data-u="${esc(u.username)}"><td class="mono">${esc(u.username)}</td><td>${esc(u.displayName)}</td>
         <td>${esc(RT.roleLabel(u.role))}</td><td>${esc(u.company || '')}</td><td>${esc(u.email || '')}</td><td>${u.notify ? '✓' : ''}</td>
         <td>${u.active ? '<span style="color:var(--ok)">啟用</span>' : '<span class="dim">停用</span>'}${u.mustChangePin ? ' <span class="dim" title="還在用你給的預設 PIN，下次登入會被要求變更">・待改 PIN</span>' : ''}</td><td><button class="btn sm ghost">編輯</button></td></tr>`).join('')}</tbody></table></div>
-      ${RT.isDemo ? '<p class="dim" style="font-size:12.5px;margin-top:12px">試用模式不會真的寄信，通知與 PIN 信的內容會顯示在瀏覽器的開發者主控台。</p>' : ''}
+      ${RT.isAdmin() ? '<div id="digestBox" class="card digest-box"><div class="dim">每日摘要狀態載入中…</div></div>' : ''}
+      ${RT.isDemo ? '<p class="dim" style="font-size:12.5px;margin-top:12px">試用模式不會真的寄信，摘要與 PIN 信的內容會顯示在瀏覽器的開發者主控台。</p>' : ''}
     </div>`;
     $('#addUser').onclick = () => userModal(null);
     main.addEventListener('click', (e) => { const tr = e.target.closest('[data-u]'); if (tr) userModal(users.find((u) => u.username === tr.dataset.u)); });
+    if (RT.isAdmin()) renderDigestBox(users);
+  }
+
+  /* ================= 每日摘要（管理者） ================= */
+  RT.fmtTime = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  async function renderDigestBox(users) {
+    const box = $('#digestBox');
+    if (!box) return;
+    let s;
+    try { s = await RT.call('digestStatus'); } catch (e) {
+      box.innerHTML = `<h3>每日摘要 Email</h3><p class="overdue" style="margin:0">讀取失敗：${esc(e.message)}</p>`;
+      return;
+    }
+    if (!$('#digestBox')) return;
+    const last = s.lastRun;
+    const trig = RT.isDemo ? '<span class="dim">試用模式沒有排程，可按「立即執行」模擬</span>'
+      : s.trigger === true ? '<span style="color:var(--ok)">已啟用</span>'
+        : s.trigger === false ? '<span class="overdue">尚未安裝（請在 Apps Script 執行 installDigestTrigger）</span>' : '<span class="dim">未知</span>';
+    box.innerHTML = `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:8px"><h3 class="grow" style="margin:0">每日摘要 Email</h3>
+        <button class="btn sm" id="dgPreview">預覽摘要</button>
+        <button class="btn sm" id="dgTest">寄測試信給我</button>
+        ${RT.isDemo ? '<button class="btn sm" id="dgRun">立即執行（試用模式）</button>' : ''}</div>
+      <div class="digest-grid">
+        <span class="dim">寄送時間</span><span>每天 ${esc(s.schedule)} 結算並寄出（Google 排程約有 10–25 分鐘誤差）・下次：${esc(RT.fmtTime(s.nextAt))}</span>
+        <span class="dim">排程</span><span>${trig}</span>
+        <span class="dim">上次寄出</span><span>${last ? `${esc(RT.fmtTime(last.at))}，涵蓋 ${esc(RT.fmtTime(last.from))} – ${esc(RT.fmtTime(last.to))}，${last.events} 項異動，寄出 ${last.mails} 封${last.failed ? `，<span class="overdue">失敗 ${last.failed} 封</span>` : ''}` : '<span class="dim">還沒有寄過</span>'}</span>
+        <span class="dim">目前累積</span><span>${s.pending.events} 項異動（${esc(RT.fmtTime(s.pending.from))} 之後）</span>
+        <span class="dim">收件人</span><span>${s.recipients.length ? `${s.recipients.length} 位：${s.recipients.map((r) => esc(r.displayName)).join('、')}` : '<span class="dim">沒有（帳號要勾選「每日摘要 Email」並填寫 Email）</span>'}</span>
+        ${s.quota !== null && s.quota !== undefined ? `<span class="dim">寄信額度</span><span>今天還可以寄 ${s.quota} 封</span>` : ''}
+      </div>
+      ${s.ready === false ? '<p class="overdue" style="margin:8px 0 0">還沒有 Events 工作表，請在 Apps Script 重新執行 setup。</p>' : ''}`;
+    $('#dgPreview').onclick = () => digestPreviewModal(users);
+    $('#dgTest').onclick = (e) => RT.busy(e.currentTarget, async () => {
+      try { const r = await RT.call('sendTestDigest'); RT.toast('測試信已寄到 ' + r.email, 'ok'); } catch (er) { RT.fail(er); }
+    });
+    if ($('#dgRun')) $('#dgRun').onclick = () => {
+      try {
+        const r = RT.demoRunDigest(true);
+        RT.toast(r.skipped ? r.skipped : `已模擬寄出 ${r.mails} 封（${r.events} 項異動），內容在開發者主控台`, 'ok');
+        renderDigestBox(users);
+      } catch (er) { RT.fail(er); }
+    };
+  }
+
+  function digestPreviewModal(users) {
+    const me = RT.user().username.toLowerCase();
+    const opts = users.filter((u) => u.active).map((u) => `<option value="${esc(u.username)}" ${u.username.toLowerCase() === me ? 'selected' : ''}>${esc(u.displayName)}（${esc(u.username)}）${u.notify && u.email ? '' : '・不會收到'}</option>`).join('');
+    RT.modal({
+      title: '預覽每日摘要', wide: true, okText: null, cancelText: '關閉', noFocus: true,
+      body: `<label class="field"><span>以誰的身分預覽（只預覽，不會寄出）</span><select name="who">${opts}</select></label>
+        <div class="dim" data-info style="font-size:12.5px;margin:0 0 8px"></div>
+        <div class="digest-frame"></div>`,
+      onOpen: (m) => {
+        const sel = $('[name=who]', m), info = $('[data-info]', m), fr = $('.digest-frame', m);
+        fr.addEventListener('click', (e) => { const a = e.target.closest('a'); if (a) { e.preventDefault(); window.open(a.href, '_blank'); } });
+        const load = async () => {
+          info.textContent = '載入中…'; fr.innerHTML = '';
+          try {
+            const r = await RT.call('previewDigest', { username: sel.value });
+            const range = `${RT.fmtTime(r.window.from)} – ${RT.fmtTime(r.window.to)}`;
+            if (!r.digest) { info.textContent = `期間 ${range}：沒有需要通知這個人的異動，這段期間不會寄信給他。`; return; }
+            info.innerHTML = `主旨：<b>${esc(r.digest.subject)}</b>　${r.user.notify && r.user.email ? '' : '<span class="overdue">（這個帳號沒有開啟摘要或沒有 Email，實際不會寄出）</span>'}`;
+            fr.innerHTML = r.digest.html; // 由 core.js 產生，內容都已跳脫
+          } catch (e) { info.textContent = e.message; }
+        };
+        sel.onchange = load;
+        load();
+      }
+    });
+  }
+
+  /* ================= 更新紀錄 ================= */
+  function changelogMailText(e) {
+    return `各位好：\n\nRetake Notes 已更新到 v${e.version}（${e.date}），這次的更新內容：\n\n` +
+      e.items.map((i) => '• ' + i).join('\n') + '\n\n使用上有任何問題，請與管理者聯絡。';
+  }
+  function changelogSendModal(entry, info, after) {
+    const n = info.recipients;
+    let decided = false;
+    RT.modal({
+      title: `v${entry.version} 已上線，要寄更新通知嗎？`, wide: true, noFocus: true,
+      body: `<p style="margin-top:0">會寄給「帳號管理」中所有啟用、有填 Email 的帳號，共 <b>${n}</b> 位（每位一封）。${info.quota !== null && info.quota !== undefined ? `今天還可以寄 ${info.quota} 封。` : ''}寄出前可以修改文字。</p>
+        <label class="field"><span>主旨</span><input type="text" name="subject" value="${esc(`[Retake Notes] v${entry.version} 更新：${entry.title}`)}"></label>
+        <label class="field"><span>內容</span><textarea name="body" rows="12">${esc(changelogMailText(entry))}</textarea></label>`,
+      extraFoot: '<button class="btn" data-skip>這次不寄</button>',
+      cancelText: '稍後再說', okText: `寄送給 ${n} 位`,
+      onOpen: (m, close) => {
+        if (!n) $('[data-ok]', m).disabled = true;
+        $('[data-skip]', m).onclick = async () => {
+          try { await RT.call('skipChangelog', { version: entry.version }); decided = true; RT.toast('已記錄：這個版本不寄通知'); close(); } catch (e) { RT.fail(e); }
+        };
+      },
+      onOk: async (m) => {
+        const r = await RT.call('sendChangelog', { version: entry.version, subject: $('[name=subject]', m).value, body: $('[name=body]', m).value });
+        decided = true;
+        RT.toast(`已寄出 ${r.sent} 封更新通知` + (r.failed.length ? `，${r.failed.length} 封失敗：${r.failed.join('、')}` : ''), r.failed.length ? 'bad' : 'ok');
+      },
+      onClose: () => {
+        if (!decided) { try { sessionStorage.setItem('rt_cl_later_' + entry.version, '1'); } catch (e) { /* 略過 */ } }
+        if (after) after();
+      }
+    });
+  }
+  let changelogChecking = false;
+  async function maybeAskChangelog() {
+    if (!RT.isAdmin() || RT.needsPinChange() || changelogChecking || $('.modal-back')) return;
+    const entry = (RT.CHANGELOG || []).find((e) => e.notify);
+    if (!entry) return;
+    try { if (sessionStorage.getItem('rt_cl_later_' + entry.version) || sessionStorage.getItem('rt_cl_done_' + entry.version)) return; } catch (e) { return; }
+    changelogChecking = true;
+    try {
+      const info = await RT.call('changelogStatus');
+      if (info.status[entry.version]) { sessionStorage.setItem('rt_cl_done_' + entry.version, '1'); return; }
+      if ($('.modal-back') || !RT.isAdmin()) return;
+      changelogSendModal(entry, info);
+    } catch (e) { console.warn('更新通知狀態讀取失敗', e); }
+    finally { changelogChecking = false; }
+  }
+
+  async function pageChangelog() {
+    const main = RT.shell('changelog', '<div class="page"><div class="dim">載入中…</div></div>');
+    let info = null;
+    if (RT.isAdmin()) { try { info = await RT.call('changelogStatus'); } catch (e) { info = null; } }
+    const list = RT.CHANGELOG || [];
+    const stLine = (e) => {
+      if (!info || !e.notify) return '';
+      const s = info.status[e.version];
+      if (s && s.status === 'sent') return `<span class="dim">已寄送通知：${esc(RT.fmtTime(s.at))}・${esc(s.by)}・${s.sent} 封</span>`;
+      if (s && s.status === 'skipped') return `<span class="dim">未寄送通知（${esc(s.by)} 選擇不寄）</span> <button class="btn sm" data-send="${esc(e.version)}">寄送通知</button>`;
+      return `<button class="btn sm" data-send="${esc(e.version)}">寄送通知</button>`;
+    };
+    main.innerHTML = `<div class="page changelog">
+      <div class="pagehead"><div class="grow"><h1>更新紀錄</h1><div class="muted" style="font-size:13px">目前版本 v${esc(RT.VERSION)}</div></div></div>
+      ${list.map((e) => `<div class="card cl-entry">
+        <div class="row wrap" style="gap:10px;align-items:baseline"><span class="cl-ver mono">v${esc(e.version)}</span><b class="grow">${esc(e.title)}</b><span class="dim mono">${esc(e.date)}</span></div>
+        <ul>${e.items.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>
+        ${info && e.notify ? `<div class="cl-st">${stLine(e)}</div>` : ''}</div>`).join('')}
+    </div>`;
+    main.addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-send]');
+      if (!b) return;
+      const entry = list.find((x) => x.version === b.dataset.send);
+      changelogSendModal(entry, info, () => { if (location.hash === '#/changelog') route(); });
+    });
   }
 
   function userModal(u) {
@@ -771,7 +923,7 @@
         <p class="dim" style="font-size:12.5px;margin:0 0 10px">對方用這組 PIN 第一次登入後，系統會要求改成自己的 PIN。沒有寄出的自動 PIN 只會在儲存後顯示一次，請自行轉交。</p>`}
         <p class="dim" style="font-size:12.5px;margin:0 0 10px">角色權限：${roleHelp}</p>
         <div class="row wrap" style="gap:18px">
-          <label class="chk"><input type="checkbox" name="notify" ${u ? (u.notify ? 'checked' : '') : 'checked'}> 寄送 Email 通知</label>
+          <label class="chk"><input type="checkbox" name="notify" ${u ? (u.notify ? 'checked' : '') : 'checked'}> 每日摘要 Email（每天 18:30，有異動才寄）</label>
           <label class="chk"><input type="checkbox" name="active" ${!u || u.active ? 'checked' : ''} ${self ? 'disabled' : ''}> 啟用</label>
         </div>`,
       okText: u ? '儲存' : '建立',

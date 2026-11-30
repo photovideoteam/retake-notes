@@ -29,9 +29,15 @@ var RTCore = (function () {
       'status', 'assignee', 'dueDate', 'internal', 'tags', 'mentions', 'author', 'createdAt', 'updatedAt', 'carriedFrom'],
     Replies: ['id', 'noteId', 'projectId', 'author', 'text', 'attachIds', 'statusChange', 'internal', 'createdAt'],
     Shares: ['id', 'projectId', 'versionId', 'label', 'canComment', 'expires', 'passHash', 'salt', 'createdBy', 'createdAt', 'active'],
-    Files: ['id', 'projectId', 'name', 'mime', 'ref', 'createdAt', 'createdBy']
+    Files: ['id', 'projectId', 'name', 'mime', 'ref', 'createdAt', 'createdBy'],
+    // 異動紀錄：每天傍晚彙整成「每日摘要」Email（取代每個動作都寄信）
+    Events: ['id', 'at', 'projectId', 'versionId', 'noteId', 'type', 'actor', 'internal', 'data'],
+    // 系統設定值（上次寄出摘要的時間、更新通知是否已寄出…）
+    Meta: ['id', 'value', 'updatedAt']
   };
 
+  // 每日摘要：每天 18:30（台灣時間）結算，涵蓋上次結算之後的異動
+  var DIGEST = { hour: 18, minute: 30, tzOffset: 8, keepDays: 30 };
   var SESSION_SECONDS = 6 * 3600;
   var MAX_FAIL = 5;
   var LOCK_SECONDS = 15 * 60;
@@ -292,28 +298,219 @@ var RTCore = (function () {
       return ids;
     }
 
-    /* ---------- 通知 ---------- */
-    function notify(toUsernames, subject, body, exceptUser) {
-      if (!env.mail) return;
-      var sent = {};
-      toUsernames.forEach(function (un) {
-        un = str(un).toLowerCase();
-        if (!un || sent[un] || un === str(exceptUser).toLowerCase() || un.indexOf('guest:') === 0) return;
-        var u = get('Users', un);
-        if (!u || !bool(u.active) || !bool(u.notify) || !u.email) return;
-        sent[un] = 1;
-        try { env.mail(u.email, subject, body); } catch (e) { /* 寄信失敗不影響主要動作 */ }
-      });
-    }
-    function admins() { return db.all('Users').filter(function (u) { return u.role === 'admin'; }).map(function (u) { return u.id; }); }
-    // 管理者＋此專案的專案負責人
-    function managers(p) {
-      return admins().concat(csv(p.members).filter(function (un) { return roleOf(un) === 'lead'; }));
+    /* ---------- 異動紀錄（每日摘要用） ----------
+     * 動作發生時不寄信，只記一筆 Events；每天 18:30 由 runDigest() 依收件人彙整成一封信。 */
+    function snip(s, len) { s = str(s).replace(/\s+/g, ' ').trim(); return s.length > len ? s.slice(0, len) + '…' : s; }
+    function logEvent(ctx, type, p, v, n, data, internal) {
+      try {
+        data = data || {};
+        data.by = ctx.displayName;
+        if (v) data.vl = v.label;
+        if (n && v) data.tc = noteLabel(n, v);
+        if (n) data.nt = snip(n.text, 300);
+        insert('Events', {
+          id: id('e'), at: now(), projectId: p.id, versionId: v ? v.id : '', noteId: n ? n.id : '', type: type,
+          actor: ctx.username, internal: internal ? 'TRUE' : '', data: JSON.stringify(data)
+        });
+      } catch (e) { /* 還沒有 Events 工作表（尚未重新執行 setup）時不影響主要動作 */ }
     }
     function noteLabel(n, v) {
       return TC.framesToTC(TC.tcToFrames(v.startTC || '0', v.fps, bool(v.dropFrame)) + num(n.inFrame), num(v.fps, 24), bool(v.dropFrame));
     }
-    function link(v) { return env.siteUrl ? env.siteUrl.replace(/#.*$/, '') + '#/r/' + v.id : ''; }
+    function siteBase() { return env.siteUrl ? env.siteUrl.replace(/#.*$/, '') : ''; }
+    function link(v, noteId) { return siteBase() ? siteBase() + '#/r/' + v.id + (noteId ? '?note=' + noteId : '') : ''; }
+
+    /* ---------- 系統設定值 ---------- */
+    function metaGet(key) { var r = get('Meta', key); return r ? r.value : ''; }
+    function metaSet(key, value) {
+      if (get('Meta', key)) update('Meta', key, { value: value, updatedAt: now() });
+      else insert('Meta', { id: key, value: value, updatedAt: now() });
+    }
+    function metaJson(key) { try { return JSON.parse(metaGet(key) || 'null'); } catch (e) { return null; } }
+
+    /* ---------- 每日摘要 ---------- */
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+    // 台灣時間的日期字串與「當天 18:30」的 UTC 時間
+    function localParts(d) {
+      var t = new Date(d.getTime() + DIGEST.tzOffset * 3600000);
+      return { y: t.getUTCFullYear(), m: t.getUTCMonth(), d: t.getUTCDate(), h: t.getUTCHours(), mi: t.getUTCMinutes() };
+    }
+    function localDateStr(d) { var p = localParts(d); return p.y + '-' + pad2(p.m + 1) + '-' + pad2(p.d); }
+    function localLabel(iso) {
+      if (!iso) return '';
+      var p = localParts(new Date(iso));
+      return (p.m + 1) + '/' + p.d + ' ' + pad2(p.h) + ':' + pad2(p.mi);
+    }
+    function cutoffFor(d) {
+      var p = localParts(d);
+      return new Date(Date.UTC(p.y, p.m, p.d, DIGEST.hour - DIGEST.tzOffset, DIGEST.minute));
+    }
+    function escH(s) {
+      return str(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function digestRecipients(onlyUser) {
+      return db.all('Users').filter(function (u) {
+        if (onlyUser) return u.id === str(onlyUser).toLowerCase();
+        return bool(u.active) && bool(u.notify) && u.email;
+      });
+    }
+    function eventsBetween(fromIso, toIso) {
+      var rows;
+      try { rows = db.all('Events'); } catch (e) { return []; }
+      return rows.filter(function (e) { return e.at > fromIso && e.at <= toIso; })
+        .sort(function (a, b) { return a.at < b.at ? -1 : a.at > b.at ? 1 : 0; });
+    }
+
+    // 為一位收件人彙整：專案 → 新版本 / 註記（同一則註記的多次變更合併成一列）
+    function digestFor(u, events, fromIso, toIso) {
+      var un = u.id;
+      var ctxU = { role: u.role, username: u.username };
+      var staff = isStaffRole(u.role);
+      var projects = {}, order = [];
+      var counts = { items: 0, assigned: 0, mentioned: 0 };
+      events.forEach(function (e) {
+        if (e.actor === un) return; // 自己做的事不通知自己
+        if (bool(e.internal) && !staff) return;
+        var p = get('Projects', e.projectId);
+        if (!p || !canSeeProject(ctxU, p)) return;
+        var d; try { d = JSON.parse(e.data || '{}'); } catch (x) { d = {}; }
+        var P = projects[p.id];
+        if (!P) { P = projects[p.id] = { p: p, versions: [], notes: {}, noteOrder: [] }; order.push(p.id); }
+        if (e.type === 'version') {
+          var v0 = get('Versions', e.versionId);
+          if (v0) P.versions.push({ v: v0, by: d.by, carried: d.carried });
+          return;
+        }
+        var n = get('Notes', e.noteId);
+        var v = n && get('Versions', n.versionId);
+        if (!n || !v) return; // 註記已被刪除
+        if (bool(n.internal) && !staff) return;
+        var N = P.notes[n.id];
+        if (!N) { N = P.notes[n.id] = { n: n, v: v, created: false, from: null, to: null, assignedTo: '', assignedYou: false, mentionedYou: false, replies: 0, lastReply: null, by: {} }; P.noteOrder.push(n.id); }
+        N.by[d.by || e.actor] = 1;
+        if (e.type === 'note') {
+          N.created = true;
+          if (d.assignee) { N.assignedTo = d.assignee; if (d.assignee === un) N.assignedYou = true; }
+          if ((d.mentions || []).indexOf(un) >= 0) N.mentionedYou = true;
+        } else if (e.type === 'status') {
+          if (N.from === null) N.from = d.from;
+          N.to = d.to;
+        } else if (e.type === 'assign') {
+          N.assignedTo = d.to;
+          if (d.to === un) N.assignedYou = true;
+        } else if (e.type === 'mention') {
+          if ((d.users || []).indexOf(un) >= 0) N.mentionedYou = true;
+        } else if (e.type === 'reply') {
+          N.replies++;
+          N.lastReply = { by: d.by, text: d.text };
+          if (d.change) { var sc = String(d.change).split('→'); if (N.from === null) N.from = sc[0]; N.to = sc[1]; }
+          if ((d.mentions || []).indexOf(un) >= 0) N.mentionedYou = true;
+        }
+      });
+      var html = [], text = [];
+      var site = siteBase();
+      var groups = order.map(function (pid) { return projects[pid]; }).filter(function (P) { return P.versions.length || P.noteOrder.length; });
+      if (!groups.length) return null;
+      groups.forEach(function (P) {
+        var p = P.p;
+        html.push('<h3 style="margin:22px 0 8px;font-size:16px;color:#111">' + escH(p.name) + '</h3>');
+        text.push('■ ' + p.name);
+        P.versions.forEach(function (x) {
+          counts.items++;
+          var l = link(x.v);
+          html.push('<div style="margin:0 0 6px;font-size:13px">🎬 新版本 <a href="' + escH(l) + '" style="color:#0a7ea4;font-weight:600">' + escH(x.v.label) + '</a>（' + escH(x.by) + '）' + (x.carried ? '，沿用 ' + x.carried + ' 則未解決註記' : '') + '</div>');
+          text.push('  新版本 ' + x.v.label + '（' + x.by + '） ' + l);
+        });
+        var rows = P.noteOrder.map(function (nid) { return P.notes[nid]; });
+        rows.forEach(function (N) { N.yours = N.assignedYou || N.mentionedYou || N.n.author === un || N.n.assignee === un; });
+        rows.sort(function (a, b) { return (b.yours ? 1 : 0) - (a.yours ? 1 : 0); });
+        if (rows.length) html.push('<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:13px">');
+        rows.forEach(function (N) {
+          counts.items++;
+          if (N.assignedYou) counts.assigned++;
+          if (N.mentionedYou) counts.mentioned++;
+          var chips = [], tchips = [];
+          function chip(t, color) { chips.push('<span style="display:inline-block;margin:0 4px 3px 0;padding:1px 7px;border-radius:9px;background:' + color + ';color:#fff;font-size:11.5px">' + escH(t) + '</span>'); tchips.push(t); }
+          if (N.assignedYou) chip('指派給你', '#d9480f');
+          if (N.mentionedYou) chip('提到你', '#ae3ec9');
+          if (N.created) chip('新註記', '#1c7ed6');
+          if (N.to) chip(N.from && N.from !== N.to ? '狀態 ' + N.from + ' → ' + N.to : '狀態：' + N.to, '#2b8a3e');
+          if (N.assignedTo && !N.assignedYou) chip('負責人：' + userName(N.assignedTo), '#495057');
+          if (N.replies) chip(N.replies + ' 則回覆', '#5f6b7a');
+          var l = link(N.v, N.n.id);
+          var who = Object.keys(N.by).join('、');
+          html.push('<tr><td style="padding:8px 10px;border-top:1px solid #e5e7eb;vertical-align:top;white-space:nowrap;font-family:Consolas,monospace;font-size:12px;color:#555">' +
+            (N.yours ? '★ ' : '') + escH(N.v.label) + '<br>' + escH(noteLabel(N.n, N.v)) + '</td>' +
+            '<td style="padding:8px 10px;border-top:1px solid #e5e7eb;vertical-align:top">' + chips.join('') +
+            '<div style="margin-top:2px;color:#111">' + escH(snip(N.n.text, 160)) + '</div>' +
+            (N.lastReply && N.lastReply.text ? '<div style="margin-top:3px;color:#666">↳ ' + escH(N.lastReply.by) + '：' + escH(snip(N.lastReply.text, 120)) + '</div>' : '') +
+            '<div style="margin-top:3px;color:#888;font-size:11.5px">' + escH(who) + (l ? '　<a href="' + escH(l) + '" style="color:#0a7ea4">開啟註記</a>' : '') + '</div></td></tr>');
+          text.push('  ' + (N.yours ? '★ ' : '') + N.v.label + ' ' + noteLabel(N.n, N.v) + '［' + tchips.join('／') + '］' + snip(N.n.text, 80) + (l ? ' ' + l : ''));
+        });
+        if (rows.length) html.push('</table>');
+        text.push('');
+      });
+      var range = localLabel(fromIso) + ' – ' + localLabel(toIso);
+      var head = '<p style="margin:0 0 4px;font-size:13px;color:#555">期間：' + escH(range) + '（台灣時間）</p>' +
+        '<p style="margin:0 0 6px;font-size:14px">' + groups.length + ' 個專案、' + counts.items + ' 項異動' +
+        (counts.assigned ? '，<b style="color:#d9480f">' + counts.assigned + ' 則指派給你</b>' : '') +
+        (counts.mentioned ? '，' + counts.mentioned + ' 則提到你' : '') + '。★ 表示和你有關。</p>';
+      var foot = '<p style="margin:26px 0 0;font-size:11.5px;color:#888;border-top:1px solid #e5e7eb;padding-top:10px">這是 Retake Notes 每天 ' + DIGEST.hour + ':' + pad2(DIGEST.minute) +
+        ' 寄出的異動摘要，一天最多一封，當天沒有異動就不寄。不想收到請聯絡管理者關閉「每日摘要 Email」。' + (site ? '<br><a href="' + escH(site) + '" style="color:#0a7ea4">' + escH(site) + '</a>' : '') + '</p>';
+      var bodyHtml = '<div style="font-family:\'Microsoft JhengHei\',\'PingFang TC\',Arial,sans-serif;max-width:760px;color:#222">' +
+        '<h2 style="margin:0 0 6px;font-size:19px">Retake Notes 每日摘要</h2>' + head + html.join('') + foot + '</div>';
+      var lp = localParts(new Date(toIso));
+      var subject = '[Retake] 每日摘要 ' + (lp.m + 1) + '/' + lp.d + '：' + groups.length + ' 個專案有異動' + (counts.assigned ? '，' + counts.assigned + ' 則指派給你' : '');
+      var bodyText = 'Retake Notes 每日摘要\n期間：' + range + '（台灣時間）\n★ 表示和你有關\n\n' + text.join('\n') + '\n' + site;
+      return { subject: subject, html: bodyHtml, text: bodyText, counts: counts, projects: groups.length };
+    }
+
+    // 排程呼叫：結算到今天 18:30（若提早執行則結算到現在），每位收件人最多一封
+    function runDigest(opt) {
+      opt = opt || {};
+      var nowD = new Date(now());
+      var cut = cutoffFor(nowD);
+      if (cut > nowD) cut = nowD;
+      var today = localDateStr(nowD);
+      if (!opt.force && metaGet('digest.lastDate') === today) return { skipped: '今天已經寄過摘要' };
+      var toIso = cut.toISOString();
+      var fromIso = metaGet('digest.lastCutoff') || new Date(cut.getTime() - 24 * 3600000).toISOString();
+      var events = eventsBetween(fromIso, toIso);
+      metaSet('digest.lastCutoff', toIso);
+      metaSet('digest.lastDate', today);
+      var stat = { at: now(), from: fromIso, to: toIso, events: events.length, mails: 0, failed: 0, names: [] };
+      if (events.length && env.mail) {
+        digestRecipients().forEach(function (u) {
+          var dg = digestFor(u, events, fromIso, toIso);
+          if (!dg) return;
+          try { env.mail(u.email, dg.subject, dg.text, dg.html); stat.mails++; stat.names.push(u.displayName || u.username); }
+          catch (e) { stat.failed++; stat.error = String(e && e.message || e); }
+        });
+      }
+      metaSet('digest.lastRun', JSON.stringify(stat));
+      return stat;
+    }
+    // 清掉太舊的異動紀錄（排程在 runDigest 之後呼叫）
+    function pruneEvents() {
+      var limit = new Date(new Date(now()).getTime() - DIGEST.keepDays * 86400000).toISOString();
+      var old;
+      try { old = db.all('Events').filter(function (e) { return e.at < limit; }).map(function (e) { return e.id; }); } catch (e) { return 0; }
+      if (!old.length) return 0;
+      if (db.removeMany) db.removeMany('Events', old); else old.forEach(function (x) { db.remove('Events', x); });
+      return old.length;
+    }
+    function pendingWindow() {
+      var nowIso = now();
+      var fromIso = metaGet('digest.lastCutoff') || new Date(new Date(nowIso).getTime() - 24 * 3600000).toISOString();
+      return { from: fromIso, to: nowIso };
+    }
+    function nextDigestAt() {
+      var nowD = new Date(now());
+      var cut = cutoffFor(nowD);
+      if (cut <= nowD || metaGet('digest.lastDate') === localDateStr(nowD)) cut = new Date(cut.getTime() + 86400000);
+      return cut.toISOString();
+    }
+    function requireAdmin(ctx) { if (ctx.role !== 'admin') throw err('只有管理者可以執行此動作', 'PERM'); }
 
     /* =====================================================
      * Actions
@@ -650,8 +847,7 @@ var RTCore = (function () {
           });
         }
         touchProject(p.id);
-        notify(csv(p.members).concat(admins()), '[Retake] ' + p.name + ' 新版本 ' + v.label,
-          ctx.displayName + ' 新增了版本 ' + v.label + (carried ? '（沿用 ' + carried + ' 則未解決註記）' : '') + '\n' + link(v), ctx.username);
+        logEvent(ctx, 'version', p, v, null, { carried: carried });
         var o = versionOut(v); o.carried = carried;
         return { version: o };
       }
@@ -703,6 +899,7 @@ var RTCore = (function () {
         v = versionOrThrow(ctx, n.versionId);
         if (bool(n.internal) && !seesInternal(ctx)) throw err('找不到註記');
         p = get('Projects', v.projectId);
+        var prevAssignee = str(n.assignee), prevMentions = csv(n.mentions);
         var isAuthor = n.author === ctx.username;
         var patch = { updatedAt: now() };
         var contentKeys = ['inFrame', 'outFrame', 'text', 'pinX', 'pinY'];
@@ -736,11 +933,14 @@ var RTCore = (function () {
             id: id('r'), noteId: n.id, projectId: n.projectId, author: ctx.username, text: str(d.statusComment),
             statusChange: statusBefore + '→' + n.status, internal: '', createdAt: now()
           });
-          notify(managers(p).concat([n.author, n.assignee]), '[Retake] ' + p.name + ' ' + v.label + ' ' + noteLabel(n, v) + ' 狀態：' + n.status,
-            ctx.displayName + ' 將註記狀態改為「' + n.status + '」\n\n' + n.text + '\n' + link(v), ctx.username);
+          logEvent(ctx, 'status', p, v, n, { from: statusBefore, to: n.status }, bool(n.internal));
         }
-        if (patch.assignee && patch.assignee !== ctx.username.toLowerCase()) {
-          notify([patch.assignee], '[Retake] 你被指派了一則註記：' + p.name + ' ' + v.label + ' ' + noteLabel(n, v), n.text + '\n' + link(v), ctx.username);
+        if (patch.assignee && patch.assignee !== prevAssignee) {
+          logEvent(ctx, 'assign', p, v, n, { to: patch.assignee }, bool(n.internal));
+        }
+        if (patch.mentions !== undefined) {
+          var added = csv(patch.mentions).filter(function (x) { return prevMentions.indexOf(x) < 0; });
+          if (added.length) logEvent(ctx, 'mention', p, v, n, { users: added }, bool(n.internal));
         }
       } else {
         v = versionOrThrow(ctx, str(d.versionId));
@@ -764,12 +964,7 @@ var RTCore = (function () {
         row.attachIds = saveAttachments(ctx, v.projectId, d.attachData).join(',');
         n = insert('Notes', row);
         touchProject(p.id);
-        var tc = noteLabel(n, v);
-        var body = ctx.displayName + ' 在 ' + p.name + ' ' + v.label + ' @ ' + tc + ' 留下註記：\n\n' + text + '\n\n' + link(v);
-        if (!internal) notify(csv(p.members).concat(admins()), '[Retake] ' + p.name + ' ' + v.label + ' 新註記 ' + tc, body, ctx.username);
-        notify(csv(n.mentions).concat(n.assignee ? [n.assignee] : []).filter(function (u) {
-          return !internal || isStaffUser(u);
-        }), '[Retake] 有人在註記中提到你：' + p.name + ' ' + tc, body, ctx.username);
+        logEvent(ctx, 'note', p, v, n, { assignee: n.assignee, mentions: csv(n.mentions) }, internal);
       }
       var o = noteOut(n);
       o.replies = db.all('Replies').filter(function (r) { return r.noteId === n.id && (!bool(r.internal) || seesInternal(ctx)); })
@@ -824,11 +1019,8 @@ var RTCore = (function () {
       });
       update('Notes', n.id, { updatedAt: now() });
       touchProject(p.id);
-      var tc = noteLabel(n, v);
-      var to = [n.author, n.assignee].concat(managers(p)).concat(validMentions(parseMentions(text), p));
-      if (internal) to = to.filter(isStaffUser);
-      notify(to, '[Retake] ' + p.name + ' ' + v.label + ' ' + tc + ' 新回覆' + (change ? '（' + req.status + '）' : ''),
-        ctx.displayName + '：' + text + (change ? '\n狀態：' + change : '') + '\n\n原註記：' + n.text + '\n' + link(v), ctx.username);
+      logEvent(ctx, 'reply', p, v, n, { text: snip(text, 300), change: change, mentions: validMentions(parseMentions(text), p) },
+        internal || bool(n.internal));
       var o = noteOut(get('Notes', n.id));
       o.replies = db.all('Replies').filter(function (x) { return x.noteId === n.id && (!bool(x.internal) || seesInternal(ctx)); })
         .sort(function (a, b) { return a.createdAt < b.createdAt ? -1 : 1; }).map(replyOut);
@@ -927,8 +1119,100 @@ var RTCore = (function () {
       return { token: token, user: { username: 'guest:' + name, displayName: name + '（訪客）', role: 'guest' }, share: shareOut(s, true) };
     };
 
+    /* ---------- 每日摘要（管理者查看狀態、預覽、寄測試信） ---------- */
+    A.digestStatus = function (req, ctx) {
+      requireAdmin(ctx);
+      var w = pendingWindow();
+      var recips = digestRecipients();
+      var out = {
+        schedule: pad2(DIGEST.hour) + ':' + pad2(DIGEST.minute), nextAt: nextDigestAt(), lastRun: metaJson('digest.lastRun'),
+        pending: { from: w.from, to: w.to, events: eventsBetween(w.from, w.to).length },
+        recipients: recips.map(function (u) { return { username: u.username, displayName: u.displayName || u.username }; }),
+        quota: env.mailQuota ? env.mailQuota() : null,
+        trigger: env.digestTrigger ? env.digestTrigger() : null,
+        mailEnabled: !!env.mail
+      };
+      try { db.all('Events'); out.ready = true; } catch (e) { out.ready = false; }
+      return out;
+    };
+    // 預覽某位使用者「目前累積、下次會收到」的摘要（不會寄出）
+    A.previewDigest = function (req, ctx) {
+      requireAdmin(ctx);
+      var u = get('Users', str(req.username || ctx.username).toLowerCase());
+      if (!u) throw err('找不到帳號');
+      var w = pendingWindow();
+      var dg = digestFor(u, eventsBetween(w.from, w.to), w.from, w.to);
+      return { digest: dg, window: w, user: publicUser(u) };
+    };
+    A.sendTestDigest = function (req, ctx) {
+      requireAdmin(ctx);
+      if (!env.mail) throw err('系統沒有開啟寄信功能');
+      var u = ctx.user;
+      if (!u.email) throw err('你的帳號沒有填 Email');
+      var w = pendingWindow();
+      var dg = digestFor(u, eventsBetween(w.from, w.to), w.from, w.to);
+      if (!dg) throw err('目前沒有需要通知你的異動，沒有寄出');
+      env.mail(u.email, '[測試] ' + dg.subject, dg.text, dg.html);
+      return { email: u.email };
+    };
+
+    /* ---------- 更新通知（管理者決定是否寄給所有帳號） ---------- */
+    function changelogRecipients() {
+      return db.all('Users').filter(function (u) { return bool(u.active) && u.email; });
+    }
+    function changelogKey(ver) {
+      ver = str(ver).trim();
+      if (!/^[\w.-]{1,20}$/.test(ver)) throw err('版本號不正確');
+      return 'changelog:' + ver;
+    }
+    A.changelogStatus = function (req, ctx) {
+      requireAdmin(ctx);
+      var out = {};
+      db.all('Meta').forEach(function (m) {
+        if (m.id.indexOf('changelog:') === 0) { try { out[m.id.slice(10)] = JSON.parse(m.value); } catch (e) { /* 略過 */ } }
+      });
+      return { status: out, recipients: changelogRecipients().length, quota: env.mailQuota ? env.mailQuota() : null };
+    };
+    A.sendChangelog = function (req, ctx) {
+      requireAdmin(ctx);
+      if (!env.mail) throw err('系統沒有開啟寄信功能');
+      var key = changelogKey(req.version);
+      var prev = metaJson(key);
+      if (prev && prev.status === 'sent' && !req.again) throw err('這個版本的更新通知已經寄過了');
+      var subject = str(req.subject).trim().slice(0, 200);
+      var body = str(req.body).trim().slice(0, 20000);
+      if (!subject || !body) throw err('請輸入主旨與內容');
+      var list = changelogRecipients();
+      if (!list.length) throw err('帳號管理裡沒有填 Email 的帳號');
+      if (env.mailQuota) {
+        var q = env.mailQuota();
+        if (q !== null && q < list.length) throw err('今天的寄信額度只剩 ' + q + ' 封，不夠寄給 ' + list.length + ' 位，請明天再寄');
+      }
+      var site = siteBase();
+      var html = '<div style="font-family:\'Microsoft JhengHei\',\'PingFang TC\',Arial,sans-serif;max-width:720px;color:#222;font-size:14px;line-height:1.7">' +
+        escH(body).replace(/\n/g, '<br>') +
+        (site ? '<p style="margin:22px 0 0;font-size:12px;color:#888;border-top:1px solid #e5e7eb;padding-top:10px">完整更新紀錄：<a href="' + escH(site + '#/changelog') + '" style="color:#0a7ea4">' + escH(site + '#/changelog') + '</a></p>' : '') +
+        '</div>';
+      var text = body + (site ? '\n\n完整更新紀錄：' + site + '#/changelog' : '');
+      var sent = 0, failed = [];
+      list.forEach(function (u) {
+        try { env.mail(u.email, subject, text, html); sent++; }
+        catch (e) { failed.push(u.displayName || u.username); }
+      });
+      metaSet(key, JSON.stringify({ status: 'sent', by: ctx.displayName, at: now(), sent: sent, failed: failed.length }));
+      return { sent: sent, failed: failed };
+    };
+    A.skipChangelog = function (req, ctx) {
+      requireAdmin(ctx);
+      var key = changelogKey(req.version);
+      var prev = metaJson(key);
+      if (prev && prev.status === 'sent') return {};
+      metaSet(key, JSON.stringify({ status: 'skipped', by: ctx.displayName, at: now() }));
+      return {};
+    };
+
     /* ---------- 入口 ---------- */
-    var PUBLIC = { ping: 1, login: 1, shareInfo: 1, shareLogin: 1, logout: 1 };
+    var PUBLIC ={ ping: 1, login: 1, shareInfo: 1, shareLogin: 1, logout: 1 };
     var ALLOWED_BEFORE_PIN_CHANGE = { me: 1, changePin: 1 };
 
     function handle(req) {
@@ -957,11 +1241,11 @@ var RTCore = (function () {
       return true;
     }
 
-    return { handle: handle, bootstrap: bootstrap };
+    return { handle: handle, bootstrap: bootstrap, runDigest: runDigest, pruneEvents: pruneEvents };
   }
 
   return {
-    create: create, SCHEMA: SCHEMA, TC: TC, NOTE_STATUS: NOTE_STATUS, NOTE_DONE: NOTE_DONE,
+    create: create, SCHEMA: SCHEMA, TC: TC, DIGEST: DIGEST, NOTE_STATUS: NOTE_STATUS, NOTE_DONE: NOTE_DONE,
     VENDOR_NOTE_STATUS: VENDOR_NOTE_STATUS, VERSION_STATUS: VERSION_STATUS, PROJECT_STATUS: PROJECT_STATUS,
     ROLES: ROLES, ROLE_LABEL: ROLE_LABEL, MEMBER_ROLES: MEMBER_ROLES
   };
