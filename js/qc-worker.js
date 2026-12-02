@@ -491,7 +491,7 @@ Analyzer.prototype.fireflies = function (j) {
       if (persist) continue;
       // 前後格附近也有類似的孤立小點 → 是移動中的粒子（火花、灰塵），不是雜點
       if (this.nearPeak(p, x, y, v, t, dark) || this.nearPeak(n, x, y, v, t, dark)) continue;
-      pts.push({ x, y, v, dark });
+      pts.push({ x, y, v, dark, c: dark ? ringNear - v : v - ringNear, t });
       if (pts.length > 400) break;
     }
     if (pts.length > 400) break;
@@ -656,9 +656,31 @@ Analyzer.prototype.finish = function () {
   const isDup = (k) => k >= 1 && !cut[k] && !solid[k] && d[k] < dupThr;
   const dupCtx = new Float32Array(n);
   for (let k = 1; k < n; k++) dupCtx[k] = wmed((j) => (j >= 1 && !cut[j] && d[j] >= dupThr ? d[j] : NaN), k, 10) || 0;
+  // 規律的重複格（每 2–6 格重複一格）：幀率轉換（24→30）或變速，整段合成一筆「提示」
+  const cadence = []; // [起, 迄, 間隔]
+  const dupRuns = (a, b, sh) => {
+    const st = [];
+    for (let j = Math.max(1, a); j <= Math.min(n - 1, b); j++) {
+      if (shotOf[j] !== sh || !isDup(j)) continue;
+      if (!st.length || j - st[st.length - 1].e > 1) st.push({ s: j, e: j }); else st[st.length - 1].e = j;
+    }
+    return st;
+  };
   for (let k = 1; k < n;) {
     if (!isDup(k) || flagged[k]) { k++; continue; }
     let e = k; while (e + 1 < n && isDup(e + 1)) e++;
+    const runs = dupRuns(k - 15, e + 15, shotOf[k]);
+    if (runs.length >= 3 && e - k < 2) {
+      const gaps = []; for (let q = 1; q < runs.length; q++) gaps.push(runs[q].s - runs[q - 1].s);
+      gaps.sort((a, b) => a - b);
+      const g = gaps[gaps.length >> 1];
+      if (g >= 2 && g <= 6) {
+        const last = cadence[cadence.length - 1];
+        if (last && k - last[1] <= 8) { last[1] = e; } else cadence.push([k - 1, e, g]);
+        for (let j = k; j <= e; j++) flagged[j] = 1;
+        k = e + 1; continue;
+      }
+    }
     // 一拍二（每格重複一次）或刻意的慢動作：附近重複的比例很高就不列出
     let dc = 0, tc = 0;
     for (let j = Math.max(1, k - 12); j <= Math.min(n - 1, e + 12); j++) { if (shotOf[j] !== shotOf[k]) continue; tc++; if (isDup(j)) dc++; }
@@ -670,9 +692,24 @@ Analyzer.prototype.finish = function () {
     }
     k = e + 1;
   }
+  cadence.forEach(([a, b, g]) => {
+    add({ type: 'dup', sev: 'info', inF: F(a), outF: F(b),
+      detail: `規律的重複格：這段大約每 ${g} 格就有 1 格和前一格相同。通常是幀率轉換（例如 24→30 fps）或變速（慢動作）造成；如果不是刻意的，請檢查輸出設定` });
+  });
 
   // 5. 疑似跳格（少一格：動作量突然變成前後的兩倍左右）
   const R = s >= 1.5 ? 2.3 : s <= 0.7 ? 1.6 : 1.85;
+  // 規律出現的「變快」（每 3–6 格一次）是幀率轉換造成的，不是少一格
+  const spike = (j, sh, fl, m) => j >= 1 && j < n && shotOf[j] === sh && !cut[j] && d[j] - fl > 1.35 * m;
+  const periodic = (k, fl, m) => {
+    const sh = shotOf[k];
+    for (let P = 3; P <= 6; P++) {
+      const a = spike(k - P, sh, fl, m), b = spike(k + P, sh, fl, m);
+      if ((a && b) || (a && spike(k - 2 * P, sh, fl, m)) || (b && spike(k + 2 * P, sh, fl, m))) return P;
+    }
+    return 0;
+  };
+  const skipCad = [];
   // 少一格時，畫面上「會動的地方」大多同時變快；只有一小塊變（例如數字跳動）不算
   const spreadUp = (k, fl) => {
     let moving = 0, up = 0;
@@ -690,15 +727,28 @@ Analyzer.prototype.finish = function () {
     if (m < 0.4) continue;
     const dk = d[k] - fl, dp = d[k - 1] - fl, dn = d[k + 1] - fl;
     if (dk > R * m && d[k] > 1.2 && Math.abs(dp - m) < 0.3 * m && Math.abs(dn - m) < 0.3 * m && spreadUp(k, fl)) {
-      add({ type: 'skip', sev: 'warn', inF: F(k - 1), outF: F(k), detail: `疑似跳格：這兩格之間的動作量約是前後的 ${(dk / m).toFixed(1)} 倍，可能少了一格（或動作本身突然加速）` });
+      const P = periodic(k, fl, m);
+      if (P) {
+        const last = skipCad[skipCad.length - 1];
+        if (last && shotOf[last[1]] === shotOf[k] && k - last[1] <= 3 * P) last[1] = k; else skipCad.push([k - 1, k, P]);
+      } else add({ type: 'skip', sev: 'warn', inF: F(k - 1), outF: F(k), detail: `疑似跳格：這兩格之間的動作量約是前後的 ${(dk / m).toFixed(1)} 倍，可能少了一格（或動作本身突然加速）` });
       flagged[k] = 1;
     }
   }
+  skipCad.forEach(([a, b, P]) => {
+    add({ type: 'skip', sev: 'info', inF: F(a), outF: F(b),
+      detail: `規律的動作跳動：這段大約每 ${P} 格動作就快一拍。通常是幀率轉換或變速造成，不是單獨少一格；如果不是刻意的，請檢查輸出設定` });
+  });
+
+  // 轉場（剪接點、溶接、快速甩鏡）前後的格：和前後格比較沒有意義，不判斷局部閃爍與雜點
+  const bigJump = (k) => k >= 1 && k < n && d[k] > Math.max(18 * s, 3 * (motion[k] || 0) + 6);
+  const trans = (k) => cut[k] || (k + 1 < n && cut[k + 1]) || bigJump(k) || bigJump(k + 1);
 
   // 6. 局部閃爍／破面：畫面某一塊只在這一格不一樣
   const bmedBuf = (b, k) => wmed((j) => (j >= 1 && !cut[j] ? this.bd[j * NB + b] : NaN), k, 6);
+  const glitchHits = new Map();
   for (let k = 1; k < n - 1; k++) {
-    if (flagged[k] || cut[k] || cut[k + 1] || solid[k]) continue;
+    if (flagged[k] || trans(k) || solid[k]) continue;
     const thrAbs = Math.max(10 * s, 3 * (motion[k] || 0));
     const hits = [];
     for (let b = 0; b < NB; b++) {
@@ -708,10 +758,25 @@ Analyzer.prototype.finish = function () {
       const mb = bmedBuf(b, k) || 0;
       if (mn > 4 * mb) hits.push(b);
     }
-    if (hits.length) {
-      add({ type: 'glitch', sev: 'warn', inF: F(k), outF: F(k), box: gridBoxes(hits, BX, BY),
-        detail: `局部閃爍：框起來的區域只在這一格不一樣（${hits.length} 個區塊），常見於破面、物件消失、貼圖或陰影閃一下` });
-      flagged[k] = 1;
+    if (hits.length) glitchHits.set(k, hits);
+  }
+  // 連續好幾格都「只有這一格不一樣」→ 是快速移動的小物件（零件飛散、粒子），不是破面
+  {
+    const ks = [...glitchHits.keys()].sort((a, b) => a - b);
+    const near = (h1, h2) => h1.some((a) => h2.some((b) => Math.abs((a % BX) - (b % BX)) <= 1 && Math.abs(((a / BX) | 0) - ((b / BX) | 0)) <= 1));
+    for (let i = 0; i < ks.length;) {
+      let j = i; while (j + 1 < ks.length && ks[j + 1] - ks[j] <= 1 && shotOf[ks[j + 1]] === shotOf[ks[i]]) j++;
+      const len = j - i + 1;
+      const moving = len >= 3 || (len === 2 && !near(glitchHits.get(ks[i]), glitchHits.get(ks[j])));
+      if (!moving) {
+        for (let q = i; q <= j; q++) {
+          const k = ks[q], hits = glitchHits.get(k);
+          add({ type: 'glitch', sev: 'warn', inF: F(k), outF: F(k), box: gridBoxes(hits, BX, BY),
+            detail: `局部閃爍：框起來的區域只在這一格不一樣（${hits.length} 個區塊），常見於破面、物件消失、貼圖或陰影閃一下` });
+          flagged[k] = 1;
+        }
+      }
+      i = j + 1;
     }
   }
 
@@ -736,13 +801,62 @@ Analyzer.prototype.finish = function () {
   let allNz = 0;
   { let c = 0; for (let k = 0; k < n; k += Math.max(1, Math.floor(n / 60))) if (!isNaN(frameNz[k]) && c < 64) tmp[c++] = frameNz[k]; allNz = median(c) || 0; }
 
-  // 8. 雜點（連續的格合成一筆）
-  const ffKeys = [...this.ff.keys()].filter((k) => !hard[k]).sort((a, b) => a - b);
+  // 8. 雜點
+  // 轉場前後的格不判斷。同一區域在前後幾格也一直有「只出現一格的小點」→ 粒子特效（灰塵、火花、亮片），
+  // 整個鏡頭合成一筆「提示」；真正的雜點通常偶爾才出現一兩個。
+  const GXc = 16, GYc = 9;
+  const cellOf = (p) => Math.min(GYc - 1, (p.y / this.H * GYc) | 0) * GXc + Math.min(GXc - 1, (p.x / this.W * GXc) | 0);
+  const ffAll = [...this.ff.keys()].filter((k) => !hard[k] && !trans(k)).sort((a, b) => a - b);
+  const cellSet = new Map();
+  ffAll.forEach((k) => { const set = new Set(); this.ff.get(k).forEach((p) => set.add(cellOf(p))); cellSet.set(k, set); });
+  const busy = (k, c) => {
+    const cx = c % GXc, cy = (c / GXc) | 0;
+    let cnt = 0;
+    for (let j = k - 6; j <= k + 6; j++) {
+      if (j === k || !cellSet.has(j) || shotOf[j] !== shotOf[k]) continue;
+      const set = cellSet.get(j); let hit = false;
+      for (let dy = -1; dy <= 1 && !hit; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const x = cx + dx, y = cy + dy;
+        if (x >= 0 && y >= 0 && x < GXc && y < GYc && set.has(y * GXc + x)) { hit = true; break; }
+      }
+      if (hit && ++cnt >= 2) return true;
+    }
+    return false;
+  };
+  // 鏡頭裡有 20% 以上的格都有小點 → 整個鏡頭當成粒子／閃爍材質
+  const shotLen = new Map(), shotFF = new Map();
+  for (let k = 0; k < n; k++) shotLen.set(shotOf[k], (shotLen.get(shotOf[k]) || 0) + 1);
+  ffAll.forEach((k) => shotFF.set(shotOf[k], (shotFF.get(shotOf[k]) || 0) + 1));
+  const particleShot = (k) => { const c = shotFF.get(shotOf[k]) || 0; return c >= 4 && c >= 0.2 * shotLen.get(shotOf[k]); };
+  // 單獨出現的雜點要夠明顯（真正的算圖雜點通常很亮）
+  const strong = (p) => p.c >= Math.max(1.6 * p.t, 72 * s);
+  const lone = new Map(), part = new Map();
+  ffAll.forEach((k) => {
+    const a = [], b = [], ps = particleShot(k);
+    this.ff.get(k).forEach((p) => {
+      if (ps || busy(k, cellOf(p))) b.push(p);
+      else if (strong(p)) a.push(p);
+    });
+    if (a.length) lone.set(k, a);
+    if (b.length) part.set(k, b);
+  });
+  {
+    const pk = [...part.keys()];
+    for (let i = 0; i < pk.length;) {
+      let j = i; while (j + 1 < pk.length && shotOf[pk[j + 1]] === shotOf[pk[i]]) j++;
+      const frames = {}; let total = 0;
+      for (let q = i; q <= j; q++) { const pts = part.get(pk[q]); total += pts.length; frames[F(pk[q])] = clusterPoints(pts, this.W, this.H); }
+      add({ type: 'firefly', sev: 'info', inF: F(pk[i]), outF: F(pk[j]), frames,
+        detail: `粒子或閃爍材質：這個鏡頭有 ${j - i + 1} 格在同一區域連續出現會閃的小點（共 ${total >= 400 ? '400+' : total} 個），看起來是特效（灰塵、火花、亮片）。如果畫面上不該有這些點，可能是整段雜點` });
+      i = j + 1;
+    }
+  }
+  const ffKeys = [...lone.keys()];
   for (let i = 0; i < ffKeys.length;) {
     let j = i; while (j + 1 < ffKeys.length && ffKeys[j + 1] - ffKeys[j] <= 2) j++;
     const frames = {}; let total = 0, darkN = 0, maxPer = 0;
     for (let q = i; q <= j; q++) {
-      const k = ffKeys[q], pts = this.ff.get(k);
+      const k = ffKeys[q], pts = lone.get(k);
       total += pts.length; maxPer = Math.max(maxPer, pts.length);
       darkN += pts.filter((p) => p.dark).length;
       frames[F(k)] = clusterPoints(pts, this.W, this.H);
@@ -782,6 +896,7 @@ Analyzer.prototype.finish = function () {
     issues: out,
     stats: { frames: n, firstFrame: n ? idx[0] : 0, lastFrame: n ? idx[n - 1] : 0, analysisW: this.W, analysisH: this.H, sens: this.sens,
       noise: Math.round(allNz * 10) / 10, motion: Math.round(mAll * 100) / 100, cuts, truncated: issues.length - out.length,
-      dbg: self.QC_DEBUG ? { d: Array.from(d.slice(0, n)).map((v) => +v.toFixed(2)), motion: Array.from(motion.slice(0, n)).map((v) => +v.toFixed(2)), cut: Array.from(cut.slice(0, n)) } : undefined }
+      dbg: self.QC_DEBUG ? { d: Array.from(d.slice(0, n)).map((v) => +v.toFixed(2)), motion: Array.from(motion.slice(0, n)).map((v) => +v.toFixed(2)), cut: Array.from(cut.slice(0, n)),
+        shot: Array.from(shotOf.slice(0, n)), ff: [...this.ff.entries()].map(([k, pts]) => [k, pts.map((p) => [p.x, p.y, p.v, p.c, Math.round(p.t)])]) } : undefined }
   };
 };
