@@ -31,11 +31,12 @@
     const S = {
       notes: data.notes, sel: q.note || null, inF: null, outF: null, draftFrame: null, attach: [], drawMode: false,
       guide: localStorage.getItem('rt_guide') || '', filters: { status: new Set(RTCore.NOTE_STATUS), q: '', assignee: '', tag: '' },
-      sort: 'tc', replyDraft: {}, replyAttach: {}, compare: null, timers: [], loopOn: false, lastSig: '', src: null
+      sort: 'tc', replyDraft: {}, replyAttach: {}, compare: null, timers: [], loopOn: false, lastSig: '', src: null, tab: 'notes', drawEnv: null
     };
     // 字幕狀態
     const SUB = { cues: [], errors: [], name: '', text: '', show: true, offset: false, onlyIssues: false, curKey: '', edit: null };
     let pageAlive = true;
+    let QC = null; // 一鍵檢查面板（下方建立）
 
     /* ---------------- 版面 ---------------- */
     const statusSel = isGuest ? RT.statusPill(version.status)
@@ -60,17 +61,17 @@
           <div class="stage" id="stage">
             <div class="panes" id="panes">
               <div class="pane" id="paneA"><video id="vA"></video>
-                <div class="vlayer" id="layerA"><canvas class="guides"></canvas><div class="subs-ov" id="subOv"></div><canvas class="annot"></canvas><div class="wm hidden"></div></div>
+                <div class="vlayer" id="layerA"><canvas class="guides"></canvas><canvas class="qc-ov"></canvas><div class="subs-ov" id="subOv"></div><canvas class="annot"></canvas><div class="wm hidden"></div></div>
                 <div class="pane-label hidden"></div><div class="tc-burn"></div></div>
               <div class="pane hidden" id="paneB"><video id="vB" muted></video>
                 <div class="vlayer" id="layerB"><canvas class="guides"></canvas><div class="wm hidden"></div></div>
                 <div class="pane-label"></div><div class="tc-burn"></div>
                 <button class="btn sm" id="cmpClose" style="position:absolute;bottom:8px;right:8px">結束比對</button></div>
             </div>
-            <div class="meter hidden" id="meter" title="音量表（dBFS）：上方燈號黃色＝超過上限、紅色＝爆音；下方數字＝目前為止的最大峰值。點一下重設"><canvas></canvas></div>
+            <div class="meter hidden" id="meter" title="音量表（dBFS）：彩色長條＝峰值 PEAK、白線＝平均音量 VU（300ms）；上方燈號黃色＝超過上限、紅色＝爆音；下方數字＝目前為止的最大峰值。點一下重設"><canvas></canvas></div>
             <div class="loader" id="loader"></div>
           </div>
-          <div class="timeline" id="tl"><div class="tl-track"><div class="tl-fill"></div></div><div class="tl-marks"></div>
+          <div class="timeline" id="tl"><div class="tl-track"><div class="tl-fill"></div></div><div class="tl-marks"></div><div class="tl-qc"></div>
             <div class="tl-io hidden" id="tlSel"></div><div class="tl-io tl-loop hidden" id="tlIO"></div><div class="tl-head"></div><div class="tl-hover hidden"></div></div>
           <div class="transport">
             <button class="btn icon" data-t="start" title="開頭 (Home)">⏮</button>
@@ -114,6 +115,7 @@
             <button data-tab="notes" class="on">註記 <span class="cnt" id="tabCntNotes"></span></button>
             <button data-tab="subs">字幕 <span class="cnt" id="tabCntSubs"></span></button>
             <button data-tab="audio">聲音 <span class="cnt" id="tabCntAudio"></span></button>
+            <button data-tab="qc" title="一鍵檢查：畫面算圖錯誤＋聲音爆音">檢查 <span class="cnt" id="tabCntQc"></span></button>
           </div>
           <div class="side-pane" data-pane="notes">
           ${canComment ? `<div class="composer" id="composer">
@@ -175,6 +177,7 @@
                 <div id="audReport"></div></div>
             </div>
           </div>
+          <div class="side-pane hidden" data-pane="qc" id="qcPane"></div>
         </aside>
       </div>
     </div>`;
@@ -201,7 +204,10 @@
         const g = $('canvas.guides', layer), dpr = window.devicePixelRatio || 1;
         g.width = Math.max(1, Math.round(r.w * dpr)); g.height = Math.max(1, Math.round(r.h * dpr));
         RT.drawGuides(g, S.guide);
-        if (p === player) { annot.resize(r.w, r.h); $('#subOv').style.fontSize = Math.max(11, r.h * 0.048) + 'px'; }
+        if (p === player) {
+          annot.resize(r.w, r.h); $('#subOv').style.fontSize = Math.max(11, r.h * 0.048) + 'px';
+          const q = $('canvas.qc-ov', layer); q.width = g.width; q.height = g.height; drawQC();
+        }
       });
       renderMarks();
     }
@@ -223,6 +229,7 @@
       updateComposerTC();
       updateOverlay();
       if (SUB.cues.length) updateSubs();
+      if (S.drawEnv && S.tab === 'audio' && (!player.playing || f % 6 === 0)) S.drawEnv();
     }
     player.on('frame', () => {
       updateFrameUI();
@@ -329,7 +336,8 @@
       } catch (e) { showLoader(null, e.message); return; }
       S.src = src;
       AUD.resetLive();
-      $('#audReport').innerHTML = '';
+      $('#audReport').innerHTML = ''; S.drawEnv = null;
+      if (QC) QC.sourceChanged();
       if (player.tainted && AUD.meter && AUD.meter.ctx) addWarn('這個雲端連結不允許讀取聲音資料：音量表無法使用，聲音也可能被靜音。請重新整理頁面，或改用本機檔案。');
       if (SUB.cues.length) recheckSubs();
       let info = null;
@@ -451,6 +459,8 @@
       if (!player.loaded()) return;
       const mk = e.target.closest('.tl-mark');
       if (mk) { selectNote(mk.dataset.id, true); return; }
+      const qm = e.target.closest('.tl-qcm');
+      if (qm && QC) { showTab('qc'); QC.select(Number(qm.dataset.qi), true); return; }
       scrubbing = true; tl.setPointerCapture(e.pointerId);
       player.pause(); player.seekFrame(frameAtX(e.clientX));
     });
@@ -462,7 +472,9 @@
       hv.style.left = (e.clientX - tl.getBoundingClientRect().left) + 'px';
       const mk = e.target.closest('.tl-mark');
       const n = mk && S.notes.find((x) => x.id === mk.dataset.id);
-      hv.textContent = n ? player.tc(n.inFrame) + '　' + String(n.text || '（畫記）').slice(0, 30) : player.tc(f);
+      const qm = !n && QC && e.target.closest('.tl-qcm');
+      hv.textContent = n ? player.tc(n.inFrame) + '　' + String(n.text || '（畫記）').slice(0, 30)
+        : qm ? player.tc(f) + '　' + QC.label(Number(qm.dataset.qi)).slice(0, 34) : player.tc(f);
       if (scrubbing) player.seekFrame(f);
     });
     tl.addEventListener('pointerup', () => { scrubbing = false; });
@@ -476,7 +488,14 @@
         const left = pctOf(n.inFrame), w = n.outFrame > n.inFrame ? pctOf(n.outFrame) - left : 0;
         return `<div class="tl-mark ${n.id === S.sel ? 'sel' : ''}" data-id="${esc(n.id)}" style="left:${left}%;${w ? `width:calc(${w}% + 8px);` : ''}background:${STATUS_VAR[n.status]}"></div>`;
       }).join('');
+      $('.tl-qc', tl).innerHTML = QC ? QC.marksHTML(pctOf) : '';
       renderIO();
+    }
+    function drawQC() {
+      const c = $('canvas.qc-ov', layerA);
+      if (!c) return;
+      if (QC && player.loaded()) QC.drawOverlay(c, player.frame);
+      else c.getContext('2d').clearRect(0, 0, c.width, c.height);
     }
     function renderIO() {
       const io = $('#tlIO');
@@ -548,6 +567,7 @@
       annot.pinLabel = draftNumber();
       annot.draftHidden = S.draftFrame !== null && S.draftFrame !== f;
       annot.render();
+      drawQC();
     }
     // 新註記送出後會拿到的編號（依時間碼排序）
     function draftNumber() {
@@ -1000,7 +1020,7 @@
     function showHelp() {
       const rows = [['Space / K', '播放 / 暫停'], ['J / L', '倒轉 / 快轉（連按加速）'], ['← / →', '上一格 / 下一格'], ['Shift + ← / →', '後退 / 前進 1 秒'],
         ['Home / End', '開頭 / 結尾'], ['↑ / ↓', '上一則 / 下一則註記'], ['I / O', '設定入點 / 出點'], ['Alt + X', '清除入出點'], ['R', '循環播放'],
-        ['D', '畫記模式'], ['Ctrl + Z / Ctrl + Shift + Z', '復原 / 重做畫記'], ['G', '切換安全框 / 遮罩'], ['S', '顯示 / 隱藏字幕'], ['M', '音量表'], ['F', '全螢幕'], ['C', '輸入註記'], ['Ctrl + Enter', '送出註記 / 回覆'], ['Esc', '結束畫記 / 取消選取']];
+        ['D', '畫記模式'], ['Ctrl + Z / Ctrl + Shift + Z', '復原 / 重做畫記'], ['G', '切換安全框 / 遮罩'], ['S', '顯示 / 隱藏字幕'], ['M', '音量表'], ['N / Shift + N', '下一個 / 上一個檢查項目'], ['F', '全螢幕'], ['C', '輸入註記'], ['Ctrl + Enter', '送出註記 / 回覆'], ['Esc', '結束畫記 / 取消選取']];
       RT.modal({ title: '快捷鍵', body: `<table class="table">${rows.map((r) => `<tr><td><span class="kbd">${esc(r[0])}</span></td><td>${esc(r[1])}</td></tr>`).join('')}</table>`, okText: null, cancelText: '關閉', noFocus: true });
     }
 
@@ -1058,6 +1078,9 @@
       $$('#sideTabs [data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
       $$('.rv-side [data-pane]').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== tab));
       if (tab === 'subs') scrollCurCue();
+      if (tab === 'audio' && S.drawEnv) requestAnimationFrame(S.drawEnv);
+      S.tab = tab;
+      drawQC();
     }
     $('#sideTabs').onclick = (e) => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); };
 
@@ -1402,7 +1425,7 @@
       meter: null, on: false, raf: 0, thr: Number(localStorage.getItem('rt_aud_thr') || -1),
       st: null, events: [],
       resetLive() {
-        AUD.st = { peakDb: [-Infinity, -Infinity], rmsDb: [-Infinity, -Infinity], holdDb: [-Infinity, -Infinity], holdT: [0, 0],
+        AUD.st = { peakDb: [-Infinity, -Infinity], rmsDb: [-Infinity, -Infinity], vu: [0, 0], holdDb: [-Infinity, -Infinity], holdT: [0, 0],
           maxDb: [-Infinity, -Infinity], clip: [false, false], over: [false, false] };
         AUD.events = [];
         renderAudLive(); renderAudEvents();
@@ -1433,7 +1456,10 @@
         for (let ch = 0; ch < 2; ch++) {
           if (r) {
             const pk = RT.toDb(r.peak[ch]);
-            st.peakDb[ch] = pk; st.rmsDb[ch] = RT.toDb(r.rms[ch]);
+            // VU：平均音量，約 300ms 的反應時間（白線）
+            const dt = Math.min(0.2, (now - (AUD.lastT || now)) / 1000), k = 1 - Math.exp(-dt / 0.3);
+            st.vu[ch] = (st.vu[ch] || 0) + (r.rms[ch] - (st.vu[ch] || 0)) * (dt ? k : 1);
+            st.peakDb[ch] = pk; st.rmsDb[ch] = RT.toDb(st.vu[ch]);
             if (pk > st.holdDb[ch] || now - st.holdT[ch] > 1500) { st.holdDb[ch] = pk; st.holdT[ch] = now; }
             if (pk > st.maxDb[ch]) st.maxDb[ch] = pk;
             const isClip = r.peak[ch] >= 0.99989, isOver = pk >= AUD.thr;
@@ -1442,9 +1468,11 @@
           } else {
             st.peakDb[ch] = Math.max(-Infinity, st.peakDb[ch] - 1.2); // 停止時讓表慢慢落下
             st.rmsDb[ch] = Math.max(-Infinity, st.rmsDb[ch] - 1.2);
+            st.vu[ch] = 0;
             if (now - st.holdT[ch] > 1500) st.holdDb[ch] = -Infinity;
           }
         }
+        AUD.lastT = now;
         RT.drawMeter($('#meter canvas'), st, AUD.thr);
         if (r && now - (AUD.lastLive || 0) > 250) { AUD.lastLive = now; renderAudLive(); }
       }
@@ -1492,28 +1520,37 @@
     $('#audMeterBtn').onclick = () => AUD.toggle();
     $('#meter').onclick = () => AUD.resetLive();
 
-    $('#audScan').onclick = async () => {
-      if (!S.src) { RT.toast('請先載入影片'); return; }
+    // 整段分析：聲音分頁和「一鍵檢查」共用
+    async function runAudioScan(onProgress) {
+      if (!S.src) throw new Error('請先載入影片');
       const btn = $('#audScan'), box = $('#audReport');
       btn.disabled = true;
       box.innerHTML = '<div class="aud-progress"><i style="width:0"></i></div><div class="dim" style="font-size:12.5px">讀取聲音中…（檔案越大越久）</div>';
       try {
         await new Promise((r) => setTimeout(r, 30));
         const buf = await RT.decodeAudio(S.src);
-        box.querySelector('.dim').textContent = '分析中…';
-        const rep = await RT.analyzeAudio(buf, AUD.thr, (p) => { const bar = box.querySelector('.aud-progress i'); if (bar) bar.style.width = Math.round(p * 100) + '%'; });
+        if (box.querySelector('.dim')) box.querySelector('.dim').textContent = '分析中…';
+        const rep = await RT.analyzeAudio(buf, AUD.thr, (p) => {
+          const bar = box.querySelector('.aud-progress i'); if (bar) bar.style.width = Math.round(p * 100) + '%';
+          if (onProgress) onProgress(p);
+        });
         rep.clip = rep.clipSamples.some((n) => n > 0);
         AUD.report = rep;
-        renderReport(rep);
+        if (pageAlive) renderReport(rep);
+        return rep;
       } catch (e) {
         box.innerHTML = `<p class="err" style="font-size:12.5px">${esc(e.message)}</p>`;
-      } finally { btn.disabled = false; renderAudLive(); }
-    };
+        throw e;
+      } finally { btn.disabled = false; if (pageAlive) renderAudLive(); }
+    }
+    $('#audScan').onclick = () => { if (!S.src) { RT.toast('請先載入影片'); return; } runAudioScan().catch(() => {}); };
     function renderReport(rep) {
       const chName = (c) => rep.channels === 1 ? '單聲道' : rep.channels === 2 ? ['L', 'R'][c] : ['L', 'R', 'C', 'LFE', 'Ls', 'Rs', '7', '8'][c] || ('Ch' + (c + 1));
       const maxPk = Math.max(...rep.peakDb), maxTp = Math.max(...rep.truePeakDb);
       const clipTotal = rep.clipSamples.reduce((s, n) => s + n, 0);
-      const verdict = rep.clip ? ['lv-err', '有爆音（數位滿格）'] : maxPk >= rep.thrDb ? ['lv-warn', `峰值超過上限 ${rep.thrDb} dBFS`] : maxTp >= rep.thrDb ? ['lv-warn', `取樣峰值沒超標，但 True Peak 超過上限`] : ['lv-ok', '沒有爆音，峰值在上限以內'];
+      const aIss = RT.qc.audioIssues(rep, player.exactFps); // L、R 同時發生的算一段
+      const nClip = aIss.filter((x) => x.type === 'aclip').length, nFlat = aIss.filter((x) => x.type === 'aflat').length;
+      const verdict = nClip ? ['lv-err', `有爆音：${nClip} 段連續滿格`] : rep.clip ? ['lv-warn', '有樣本剛好到 0 dBFS（沒有連續滿格，通常是正規化到 0 dB）'] : nFlat ? ['lv-warn', `疑似削波 ${nFlat} 段（波形被削平）`] : maxPk >= rep.thrDb ? ['lv-warn', `峰值超過上限 ${rep.thrDb} dBFS`] : maxTp >= rep.thrDb ? ['lv-warn', `取樣峰值沒超標，但 True Peak 超過上限`] : ['lv-ok', '沒有爆音，峰值在上限以內'];
       const hitsHtml = rep.hits.slice(0, 300).map((h, i) => {
         const inF = Math.floor(h.start * player.exactFps), outF = Math.floor(h.end * player.exactFps);
         const isClip = h.max >= 0.99989;
@@ -1521,6 +1558,8 @@
           <span class="sp"></span><span>${chName(h.ch)}</span><b>${RT.fmtDb(RT.toDb(h.max), 2)}</b><span class="tag-s">${isClip ? '爆音' : '超過上限'}</span></div>`;
       }).join('');
       $('#audReport').innerHTML = `<div class="aud-verdict ${verdict[0]}">${verdict[1]}</div>
+        ${rep.env ? `<div class="aud-env-wrap" title="整段波形（峰值）：綠＝正常、黃＝超過上限、紅＝爆音。點一下跳到那個時間"><canvas class="aud-env" id="audEnv"></canvas></div>` : ''}
+        ${nClip || nFlat ? `<div class="row" style="margin:6px 0 2px"><span class="dim" style="font-size:12px">爆音、削波的每一段都列在「檢查」分頁，可以直接加為註記。</span><span class="sp"></span><button class="btn sm" id="audToQc">看檢查結果</button></div>` : ''}
         <table class="table aud-table">
           <tr><th></th>${Array.from({ length: rep.channels }, (_, c) => `<th>${chName(c)}</th>`).join('')}</tr>
           <tr><td>峰值 (dBFS)</td>${rep.peakDb.map((d) => `<td class="mono ${d >= rep.thrDb ? 'lv-err' : ''}">${RT.fmtDb(d, 2)}</td>`).join('')}</tr>
@@ -1536,12 +1575,94 @@
         <p class="dim" style="font-size:11.5px;margin:6px 0 10px">參考：電視播出常見規範 -23 ～ -24 LUFS、True Peak ≤ -1 ～ -2 dBTP；網路平台常見約 -14 LUFS。分析時聲音以 48kHz 解碼${clipTotal ? '' : ''}。</p>
         <div class="row"><b style="font-size:13px">超過上限的時間點（${rep.hits.length}）</b></div>
         ${rep.hits.length ? hitsHtml + (rep.hits.length > 300 ? `<div class="dim">只列出前 300 筆</div>` : '') : '<div class="dim" style="font-size:12.5px;padding:6px 0">沒有任何地方超過上限。</div>'}`;
+      const envC = $('#audEnv');
+      if (envC) {
+        const draw = () => RT.drawEnvelope(envC, rep, player.loaded() ? player.frame / player.exactFps : undefined);
+        requestAnimationFrame(draw);
+        S.drawEnv = draw;
+        envC.onclick = (e) => {
+          if (!player.loaded()) return;
+          const r = envC.getBoundingClientRect();
+          player.pause(); player.seekFrame(Math.floor((e.clientX - r.left) / r.width * rep.duration * player.exactFps));
+        };
+      }
+      if ($('#audToQc')) $('#audToQc').onclick = () => {
+        // 還沒做過一鍵檢查：把這次的聲音結果直接放進檢查分頁
+        if (QC) QC.useAudio(rep);
+        showTab('qc');
+      };
     }
     $('#audReport').addEventListener('click', (e) => {
       const r = e.target.closest('[data-f]');
       if (r && player.loaded()) { player.pause(); player.seekFrame(Number(r.dataset.f)); }
     });
     AUD.resetLive();
+
+    /* ---------------- 一鍵檢查（畫面＋聲音） ---------------- */
+    function qcToNote(it) {
+      if (!canComment) return;
+      if (!player.loaded()) { RT.toast('請先載入影片'); return; }
+      player.pause();
+      if (S.drawMode) setDrawMode(false);
+      const f = RT.qc.firstFrame(it);
+      S.inF = it.outF > f ? f : null; S.outF = it.outF > f ? it.outF : null; ioChanged();
+      player.seekFrame(f);
+      annot.clear();
+      const shapes = RT.qc.shapesFor(it, f);
+      if (shapes.length) { annot.shapes = shapes; annot.emit('change'); annot.render(); }
+      updateComposerTC();
+      showTab('notes');
+      const ta = $('#cText');
+      ta.value = `【QC】${it.detail}\n`;
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+      RT.toast(shapes.length ? '已帶入時間與圈選位置，可以修改說明後送出' : '已帶入時間，可以修改說明後送出');
+    }
+    async function qcBatchNotes(list, onProgress) {
+      if (!canComment || !player.loaded()) { RT.toast('請先載入影片'); return; }
+      const MAX = 100;
+      // 已經加過的（同一格、同一類）跳過
+      const exists = (it) => S.notes.some((n) => n.inFrame === RT.qc.firstFrame(it) && String(n.text || '').startsWith(`【QC】${it.detail.split('：')[0]}`));
+      const todo = list.filter((it) => !exists(it)).slice(0, MAX);
+      if (!todo.length) { RT.toast('這些項目都已經加過註記了'); return; }
+      const ok = await RT.confirm(`把 ${todo.length} 個檢查項目建立成註記？${list.length - todo.length > 0 ? `（${list.length - todo.length} 個已經加過或超過 ${MAX} 個上限，會略過）` : ''}\n每則註記都會帶入時間碼、截圖與圈選位置。`, '建立註記');
+      if (!ok) return;
+      player.pause();
+      if (S.drawMode) setDrawMode(false);
+      let done = 0, fail = 0;
+      if (onProgress) onProgress(0, todo.length);
+      for (const it of todo) {
+        if (!pageAlive) return;
+        const f = RT.qc.firstFrame(it);
+        const shapes = RT.qc.shapesFor(it, f);
+        try {
+          await seekAndWait(f);
+          const thumb = RT.captureFrame(vA, shapes, null, 480);
+          const res = await RT.call('saveNote', { note: {
+            versionId: vid, inFrame: f, outFrame: Math.max(f, it.outF), text: `【QC】${it.detail}`,
+            drawing: shapes.length ? shapes : null, pinX: null, pinY: null, assignee: '', dueDate: '', internal: false, thumbData: thumb, attachData: [] } });
+          if (thumb && res.note.thumbId) RT.putFileCache(res.note.thumbId, thumb);
+          S.notes.push(res.note);
+          done++;
+        } catch (e) { fail++; console.error(e); }
+        if (onProgress) onProgress(done + fail, todo.length);
+      }
+      renderNotes(); renderMarks(); updateFilterOptions();
+      RT.toast(`已建立 ${done} 則註記${fail ? `，${fail} 則失敗` : ''}`, fail ? 'bad' : 'ok');
+    }
+    const fileKey = () => {
+      if (!S.src) return '';
+      return S.src.file ? `${S.src.file.name}|${S.src.file.size}` : (version.fileName ? `${version.fileName}|${version.fileSize || ''}` : S.src.url);
+    };
+    QC = RT.qcPanel({
+      root: $('#qcPane'), player, vid, version, project, tabCnt: $('#tabCntQc'),
+      getSrc: () => S.src, fileKey, canComment, isActive: () => S.tab === 'qc',
+      audioThr: () => AUD.thr,
+      seek: (f) => { if (player.loaded()) { player.pause(); player.seekFrame(f); } },
+      toNote: qcToNote, batchNotes: qcBatchNotes,
+      runAudio: (p) => runAudioScan(p),
+      onUpdate: () => { renderMarks(); drawQC(); }
+    });
 
     /* ---------------- 快捷鍵 ---------------- */
     function onKey(e) {
@@ -1585,6 +1706,7 @@
         case 'f': case 'F': handled(); toggleFs(); break;
         case 's': case 'S': handled(); if (SUB.cues.length) setSubShow(!SUB.show); else showTab('subs'); break;
         case 'm': case 'M': handled(); AUD.toggle(); break;
+        case 'n': case 'N': handled(); if (QC && QC.hasIssues()) { if (S.tab !== 'qc') showTab('qc'); QC.step(e.shiftKey ? -1 : 1); } else showTab('qc'); break;
         case 'c': case 'C': if ($('#cText')) { handled(); $('#cText').focus(); } break;
         case '?': handled(); showHelp(); break;
         case 'Escape':
@@ -1605,6 +1727,7 @@
       cancelAnimationFrame(AUD.raf);
       clearTimeout(evTimer);
       if (AUD.meter) AUD.meter.close();
+      if (QC) QC.destroy();
       player.unload();
       if (pB) pB.unload();
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});

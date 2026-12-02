@@ -288,7 +288,16 @@
   RT.analyzeAudio = async function (buffer, thrDb, onProgress) {
     var sr = buffer.sampleRate, nch = buffer.numberOfChannels, len = buffer.length;
     var thr = Math.pow(10, thrDb / 20), clipLin = 0.99989; // 約 -0.001 dBFS 視為爆音（數位滿格）
-    var peak = [], tpk = [], clipSamples = [], hits = [];
+    var peak = [], tpk = [], clipSamples = [], hits = [], clipList = [], flats = [];
+    var ENV = 1200, env = new Float32Array(ENV), envStep = Math.max(1, len / ENV);
+    var mergeSec = 0.25;
+    // 同一聲道、時間接近的合成一段
+    function addRun(list, ch, s0, s1, extra) {
+      var last = null;
+      for (var q = list.length - 1; q >= 0; q--) if (list[q].ch === ch) { last = list[q]; break; }
+      if (last && s0 / sr - last.end <= mergeSec) { last.end = s1 / sr; last.n++; if (extra > last.level) last.level = extra; }
+      else list.push({ ch: ch, start: s0 / sr, end: s1 / sr, n: 1, level: extra });
+    }
     var weights = nch === 6 ? [1, 1, 1, 0, 1.41, 1.41] : null;
     var blockLen = Math.round(sr * 0.4), hop = Math.round(sr * 0.1);
     var nBlocks = len >= blockLen ? Math.floor((len - blockLen) / hop) + 1 : 0;
@@ -303,10 +312,24 @@
       var wgt = weights ? weights[c] : 1;
       // 峰值、爆音、超過上限的區段
       var runStart = -1, runMax = 0, lastHit = -1e9, mergeGap = Math.round(sr * 0.25);
+      var clipRun = 0, clipStart = 0, flatRun = 0, flatStart = 0, prev = 0;
       for (var i = 0; i < len; i++) {
         var v = x[i], a = v < 0 ? -v : v;
         if (a > pk) pk = a;
-        if (a >= clipLin) clips++;
+        var ei = (i / envStep) | 0; if (a > env[ei]) env[ei] = a;
+        if (a >= clipLin) {
+          clips++;
+          if (!clipRun) clipStart = i;
+          clipRun++;
+        } else if (clipRun) {
+          // 連續 2 個以上滿格才算爆音（單一樣本剛好到 0 dBFS 多半是正規化）
+          if (clipRun >= 2) addRun(clipList, c, clipStart, i - 1, 1);
+          clipRun = 0;
+        }
+        // 削波：連續 8 個以上相同數值（波形被削平，之後再降低音量也看得出來）
+        if (a >= 0.25 && a < clipLin && v === prev) { if (!flatRun) flatStart = i - 1; flatRun++; }
+        else { if (flatRun >= 7) addRun(flats, c, flatStart, i - 1, prev < 0 ? -prev : prev); flatRun = 0; }
+        prev = v;
         if (a >= thr) {
           if (runStart < 0 || i - lastHit > mergeGap) {
             if (runStart >= 0) hits.push({ ch: c, start: runStart / sr, end: lastHit / sr, max: runMax });
@@ -331,6 +354,8 @@
         }
       }
       if (runStart >= 0) hits.push({ ch: c, start: runStart / sr, end: lastHit / sr, max: runMax });
+      if (clipRun >= 2) addRun(clipList, c, clipStart, len - 1, 1);
+      if (flatRun >= 7) addRun(flats, c, flatStart, len - 1, prev < 0 ? -prev : prev);
       peak.push(pk); tpk.push(Math.max(tp, pk)); clipSamples.push(clips);
 
       // 響度：K 加權後計算每個 400ms 區塊的均方值
@@ -379,7 +404,34 @@
     return {
       sampleRate: sr, channels: nch, duration: len / sr,
       peakDb: peak.map(RT.toDb), truePeakDb: tpk.map(RT.toDb), clipSamples: clipSamples,
-      lufs: lufs, shortTermMax: stMax, hits: hits, thrDb: thrDb
+      lufs: lufs, shortTermMax: stMax, hits: hits, thrDb: thrDb,
+      clips: clipList.sort(function (a, b) { return a.start - b.start; }),
+      // 削波只有一兩處可能是低頻的波峰，不算
+      flats: flats.filter(function (f) { return f.n >= 3; }).sort(function (a, b) { return a.start - b.start; }),
+      env: env
     };
+  };
+
+  /* 整段波形（峰值包絡，dB 刻度）：紅＝爆音／超過上限 */
+  RT.drawEnvelope = function (canvas, rep, curSec) {
+    var dpr = window.devicePixelRatio || 1, cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (!cw) return;
+    canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
+    var g = canvas.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.fillStyle = '#121212'; g.fillRect(0, 0, cw, ch);
+    var MIN = -48, mid = ch / 2;
+    var amp = function (lin) { var db = RT.toDb(lin); return db <= MIN ? 0 : Math.min(1, (db - MIN) / -MIN) * (mid - 2); };
+    var thrLin = Math.pow(10, rep.thrDb / 20), env = rep.env, n = env.length;
+    for (var x = 0; x < cw; x++) {
+      var i0 = Math.floor(x / cw * n), i1 = Math.max(i0 + 1, Math.floor((x + 1) / cw * n)), m = 0;
+      for (var i = i0; i < i1 && i < n; i++) if (env[i] > m) m = env[i];
+      var hgt = amp(m);
+      g.fillStyle = m >= 0.99989 ? '#ff4466' : m >= thrLin ? '#ffb21e' : '#2fd27f';
+      g.fillRect(x, mid - hgt, 1, hgt * 2 || 1);
+    }
+    var ty = amp(thrLin);
+    g.fillStyle = 'rgba(255,178,30,.6)'; g.fillRect(0, Math.round(mid - ty), cw, 1); g.fillRect(0, Math.round(mid + ty), cw, 1);
+    if (curSec !== undefined && rep.duration) { g.fillStyle = '#fff'; g.fillRect(Math.round(curSec / rep.duration * cw), 0, 1, ch); }
   };
 })();
