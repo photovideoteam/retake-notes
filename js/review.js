@@ -166,6 +166,7 @@
               <div class="row wrap" style="gap:6px 10px">
                 <button class="btn sm" id="audMeterBtn">顯示音量表</button>
                 <label class="row" style="gap:6px;font-size:12.5px">上限 <select id="audThr" style="height:28px">${[0, -0.5, -1, -2, -3, -6].map((d) => `<option value="${d}">${d === 0 ? '0' : d} dBFS</option>`).join('')}</select></label>
+                <label class="row" style="gap:6px;font-size:12.5px" title="一鍵檢查和整段分析用哪一種標準判斷爆音">標準 <select id="audRule" style="height:28px"><option value="limit">依上限</option><option value="full1s">頂到 0 dBFS 超過 1 秒</option></select></label>
                 <span class="sp"></span><button class="btn sm ghost" id="audReset">重設</button>
               </div>
               <div class="aud-live" id="audLive"></div>
@@ -1502,7 +1503,7 @@
           <div><span class="k">爆音</span><span class="v ${AUD.events.some((e) => e.clip) ? 'lv-err' : ''}">${AUD.events.filter((e) => e.clip).length} 段</span></div>
         </div><div class="dim" style="font-size:11.5px;margin-top:4px">單位 dBFS（0 = 數位滿格）。播放時即時讀取；要完整檢查請用下方「整段分析」。</div>`;
       const n = AUD.events.length;
-      $('#tabCntAudio').innerHTML = AUD.events.some((e) => e.clip) || (AUD.report && AUD.report.clip) ? '<b class="bad-n">!</b>' : n ? `<b class="warn-n">${n}</b>` : '';
+      $('#tabCntAudio').innerHTML = AUD.events.some((e) => e.clip) || (AUD.report && (AUD.reportBad !== undefined ? AUD.reportBad : AUD.report.clip)) ? '<b class="bad-n">!</b>' : n ? `<b class="warn-n">${n}</b>` : '';
     }
     function renderAudEvents() {
       const box = $('#audEvents');
@@ -1517,7 +1518,15 @@
       if (r && player.loaded()) { player.pause(); player.seekFrame(AUD.events[Number(r.dataset.aev)].inF); }
     });
     $('#audThr').value = String(AUD.thr);
-    $('#audThr').onchange = (e) => { AUD.thr = Number(e.target.value); localStorage.setItem('rt_aud_thr', AUD.thr); AUD.resetLive(); };
+    $('#audThr').onchange = (e) => { AUD.thr = Number(e.target.value); localStorage.setItem('rt_aud_thr', AUD.thr); AUD.resetLive(); if (QC) QC.audioRuleChanged(); };
+    $('#audRule').value = RT.qc.audioRule();
+    $('#audRule').onchange = (e) => { RT.qc.setAudioRule(e.target.value); audioRuleChanged(); };
+    // 兩個地方（聲音分頁、檢查分頁的設定）都可以換標準
+    function audioRuleChanged() {
+      $('#audRule').value = RT.qc.audioRule();
+      if (AUD.report && pageAlive) renderReport(AUD.report);
+      if (QC) QC.audioRuleChanged();
+    }
     $('#audReset').onclick = () => AUD.resetLive();
     $('#audMeterBtn').onclick = () => AUD.toggle();
     $('#meter').onclick = () => AUD.resetLive();
@@ -1551,8 +1560,12 @@
       const maxPk = Math.max(...rep.peakDb), maxTp = Math.max(...rep.truePeakDb);
       const clipTotal = rep.clipSamples.reduce((s, n) => s + n, 0);
       const aIss = RT.qc.audioIssues(rep, player.exactFps); // L、R 同時發生的算一段
-      const nClip = aIss.filter((x) => x.type === 'aclip').length, nFlat = aIss.filter((x) => x.type === 'aflat').length;
-      const verdict = nClip ? ['lv-err', `有爆音：${nClip} 段連續滿格`] : rep.clip ? ['lv-warn', '有樣本剛好到 0 dBFS（沒有連續滿格，通常是正規化到 0 dB）'] : nFlat ? ['lv-warn', `疑似削波 ${nFlat} 段（波形被削平）`] : maxPk >= rep.thrDb ? ['lv-warn', `峰值超過上限 ${rep.thrDb} dBFS`] : maxTp >= rep.thrDb ? ['lv-warn', `取樣峰值沒超標，但 True Peak 超過上限`] : ['lv-ok', '沒有爆音，峰值在上限以內'];
+      const nClip = aIss.filter((x) => x.type === 'aclip' && x.sev !== 'info').length, nFlat = aIss.filter((x) => x.type === 'aflat').length;
+      const full1s = RT.qc.audioRule() === 'full1s', nShort = (rep.touches || rep.clips || []).length;
+      AUD.reportBad = full1s ? nClip > 0 : rep.clip;
+      renderAudLive();
+      const verdict = full1s ? (nClip ? ['lv-err', `有爆音：${nClip} 段頂到 0 dBFS 超過 1 秒`] : nShort ? ['lv-ok', '沒有超過 1 秒的爆音（有短暫頂到 0 dBFS，依目前標準不算錯誤）'] : ['lv-ok', '沒有頂到 0 dBFS（依目前標準正常）'])
+        : nClip ? ['lv-err', `有爆音：${nClip} 段連續滿格`] : rep.clip ? ['lv-warn', '有樣本剛好到 0 dBFS（沒有連續滿格，通常是正規化到 0 dB）'] : nFlat ? ['lv-warn', `疑似削波 ${nFlat} 段（波形被削平）`] : maxPk >= rep.thrDb ? ['lv-warn', `峰值超過上限 ${rep.thrDb} dBFS`] : maxTp >= rep.thrDb ? ['lv-warn', `取樣峰值沒超標，但 True Peak 超過上限`] : ['lv-ok', '沒有爆音，峰值在上限以內'];
       const hitsHtml = rep.hits.slice(0, 300).map((h, i) => {
         const inF = Math.floor(h.start * player.exactFps), outF = Math.floor(h.end * player.exactFps);
         const isClip = h.max >= 0.99989;
@@ -1560,6 +1573,7 @@
           <span class="sp"></span><span>${chName(h.ch)}</span><b>${RT.fmtDb(RT.toDb(h.max), 2)}</b><span class="tag-s">${isClip ? '爆音' : '超過上限'}</span></div>`;
       }).join('');
       $('#audReport').innerHTML = `<div class="aud-verdict ${verdict[0]}">${verdict[1]}</div>
+        <div class="dim" style="font-size:11.5px;margin:-2px 0 6px">判斷標準：${esc(RT.qc.AUD_RULES[RT.qc.audioRule()].desc(rep.thrDb))}</div>
         ${rep.env ? `<div class="aud-env-wrap" title="整段波形（峰值）：綠＝正常、黃＝超過上限、紅＝爆音。點一下跳到那個時間"><canvas class="aud-env" id="audEnv"></canvas></div>` : ''}
         ${nClip || nFlat ? `<div class="row" style="margin:6px 0 2px"><span class="dim" style="font-size:12px">爆音、削波的每一段都列在「檢查」分頁，可以直接加為註記。</span><span class="sp"></span><button class="btn sm" id="audToQc">看檢查結果</button></div>` : ''}
         <table class="table aud-table">
@@ -1695,6 +1709,7 @@
       root: $('#qcPane'), player, vid, version, project, tabCnt: $('#tabCntQc'),
       getSrc: () => S.src, fileKey, canComment, isActive: () => S.tab === 'qc', getNotes: () => S.notes,
       audioThr: () => AUD.thr,
+      onAudioRule: () => { $('#audRule').value = RT.qc.audioRule(); if (AUD.report && pageAlive) renderReport(AUD.report); },
       seek: (f) => { if (player.loaded()) { player.pause(); player.seekFrame(f); } },
       toNote: qcToNote, batchNotes: qcBatchNotes,
       verdict: canComment && !isGuest ? qcVerdict : null, unverdict: canComment && !isGuest ? qcUnverdict : null,

@@ -112,7 +112,19 @@
   function chName(rep, c) {
     return rep.channels === 1 ? '單聲道' : rep.channels === 2 ? ['L', 'R'][c] : ['L', 'R', 'C', 'LFE', 'Ls', 'Rs', '7', '8'][c] || ('Ch' + (c + 1));
   }
-  function audioIssues(rep, fps) {
+  /* 聲音的判斷標準（每台電腦各自記住） */
+  var AUD_RULES = {
+    limit: { label: '依上限', desc: function (thr) { return '峰值超過上限（' + thr + ' dBFS）就列出；連續滿格為爆音、波形削平為削波'; } },
+    full1s: { label: '頂到 0 dBFS 超過 1 秒', desc: function () { return '低於 0 dBFS 都算正常；頂到 0 dBFS 持續超過 1 秒才列為爆音（較短的只列為提示）'; } }
+  };
+  function audioRule() { try { return localStorage.getItem('rt_aud_rule') === 'full1s' ? 'full1s' : 'limit'; } catch (e) { return 'limit'; } }
+  function setAudioRule(r) { try { localStorage.setItem('rt_aud_rule', r === 'full1s' ? 'full1s' : 'limit'); } catch (e) { /* ignore */ } }
+  // 換標準時重新判斷用的原始資料（存在檢查結果裡）
+  function audioRaw(rep) {
+    return { channels: rep.channels, thrDb: rep.thrDb, clips: rep.clips || null, touches: rep.touches || null, flats: rep.flats || [], hits: rep.hits || [] };
+  }
+  function audioIssues(rep, fps, rule) {
+    rule = rule || audioRule();
     var fr = function (sec) { return Math.max(0, Math.floor(sec * fps)); };
     var ov = function (a, b) { return a.start <= b.end + 0.05 && a.end >= b.start - 0.05; };
     var clips = (rep.clips || rep.hits.filter(function (h) { return h.max >= 0.99989; }).map(function (h) { return { ch: h.ch, start: h.start, end: h.end, n: 0 }; }))
@@ -137,6 +149,23 @@
     var chs = function (g) { return g.chs.sort().map(function (c) { return chName(rep, c); }).join('+'); };
     var dur = function (g) { var s = g.end - g.start; return s >= 0.1 ? '，約 ' + s.toFixed(1) + ' 秒' : ''; };
     var out = [];
+    if (rule === 'full1s') {
+      // 只看「頂到 0 dBFS」的區段（相隔 0.25 秒內的算同一段），持續超過 1 秒才算錯誤
+      var tl = (rep.touches || rep.clips || []).map(function (c) { return { ch: c.ch, start: c.start, end: c.end, n: c.n, max: 1 }; });
+      var shorts = [];
+      group(tl).forEach(function (g) {
+        var s = g.end - g.start, sec = s >= 0.1 ? s.toFixed(1) : '不到 0.1';
+        if (s > 1) out.push({ type: 'aclip', sev: 'err', inF: fr(g.start), outF: fr(g.end),
+          detail: '爆音：' + chs(g) + ' 頂到 0 dBFS 持續約 ' + sec + ' 秒（標準：超過 1 秒才算錯誤），聽起來會破音' });
+        else shorts.push({ type: 'aclip', sev: 'info', inF: fr(g.start), outF: fr(g.end),
+          detail: '短暫頂到 0 dBFS：' + chs(g) + ' 約 ' + sec + ' 秒，不到 1 秒，依目前的聲音標準不算錯誤' });
+      });
+      // 很多處短暫頂到：合成一筆提示，避免清單太長
+      if (shorts.length > 10) out.push({ type: 'aclip', sev: 'info', inF: shorts[0].inF, outF: shorts[0].outF,
+        detail: '短暫頂到 0 dBFS 共 ' + shorts.length + ' 處（每處都不到 1 秒，第一處在這裡），依目前的聲音標準不算錯誤' });
+      else out = out.concat(shorts);
+      return out.sort(function (a, b) { return a.inF - b.inF; });
+    }
     group(clips).forEach(function (g) {
       out.push({ type: 'aclip', sev: 'err', inF: fr(g.start), outF: fr(g.end),
         detail: '爆音：' + chs(g) + ' 聲音滿格（0 dBFS）' + (g.n ? '共 ' + g.n + ' 處' : '') + dur(g) + '，聽起來會破音' });
@@ -358,7 +387,8 @@
       '<div class="qc-opts hidden" id="qcOpts">' +
         '<label class="row" style="gap:6px">靈敏度 <select id="qcSens"><option value="low">低（只列明顯的）</option><option value="mid">中</option><option value="high">高（可能較多誤判）</option></select></label>' +
         '<label class="row" style="gap:6px">解析度 <select id="qcRes"><option value="1920">完整（最多 1920 寬，抓得到單一像素雜點）</option><option value="960">快速（960 寬）</option></select></label>' +
-        '<div class="dim" style="font-size:11.5px">聲音的上限在「聲音」分頁設定（目前 <span id="qcThr"></span> dBFS）。</div></div>' +
+        '<label class="row" style="gap:6px">聲音標準 <select id="qcARule"><option value="limit"></option><option value="full1s"></option></select></label>' +
+        '<div class="dim" style="font-size:11.5px" id="qcARuleDesc"></div></div>' +
       '<div id="qcProg" class="hidden"><div class="row"><span class="grow" id="qcStage"></span><button class="btn sm ghost" id="qcCancel">取消</button></div><div class="aud-progress"><i style="width:0"></i></div></div>' +
       '<div id="qcSummary" class="qc-summary"></div>' +
       '<div class="row wrap hidden" id="qcBar" style="gap:6px">' +
@@ -377,7 +407,30 @@
     $('#qcSens').value = sens; $('#qcRes').value = res;
     $('#qcSens').onchange = function (e) { localStorage.setItem('rt_qc_sens', e.target.value); };
     $('#qcRes').onchange = function (e) { localStorage.setItem('rt_qc_res', e.target.value); };
-    $('#qcOpt').onclick = function () { $('#qcThr').textContent = o.audioThr(); $('#qcOpts').classList.toggle('hidden'); };
+    function ruleUI() {
+      var thr = o.audioThr(), r = audioRule(), sel = $('#qcARule');
+      sel.options[0].textContent = '依上限（' + thr + ' dBFS）';
+      sel.options[1].textContent = AUD_RULES.full1s.label;
+      sel.value = r;
+      $('#qcARuleDesc').textContent = AUD_RULES[r].desc(thr) + (r === 'limit' ? '。上限在「聲音」分頁設定。' : '。');
+    }
+    ruleUI();
+    $('#qcOpt').onclick = function () { ruleUI(); $('#qcOpts').classList.toggle('hidden'); };
+    $('#qcARule').onchange = function (e) { setAudioRule(e.target.value); ruleUI(); applyRule(); if (o.onAudioRule) o.onAudioRule(); };
+    // 換標準：用存下來的原始資料重新判斷（不用重新分析）
+    function applyRule(quiet) {
+      if (!P.audio) return;
+      var r = audioRule();
+      if (P.audio.rule === r || (!P.audio.rule && r === 'limit')) return;
+      if (!P.audio.raw) { if (!quiet) RT.toast('這次的聲音結果是舊版產生的，請重新檢查聲音才會套用新的標準'); return; }
+      P.audio.issues = audioIssues(P.audio.raw, player.exactFps, r); P.audio.rule = r;
+      merge(); render(); o.onUpdate();
+      RT.fileStore.set('qc:' + o.vid, { at: P.at, file: P.file, video: P.video, audio: P.audio });
+    }
+    function audioResult(rep) {
+      var r = audioRule();
+      return { issues: audioIssues(rep, player.exactFps, r), rule: r, raw: audioRaw(rep), thrDb: rep.thrDb, channels: rep.channels, peakDb: rep.peakDb, lufs: rep.lufs };
+    }
     $('#qcRun').onclick = function () { run(); };
     $('#qcCancel').onclick = function () { cancel(); };
     $('#qcShow').onchange = function (e) { P.show = e.target.checked; o.onUpdate(); };
@@ -454,7 +507,7 @@
           setStage('讀取聲音中…', 0);
           try {
             var rep = await o.runAudio(function (p) { setStage('分析聲音中… ' + Math.round(p * 100) + '%', p); });
-            audio = rep ? { issues: audioIssues(rep, player.exactFps), thrDb: rep.thrDb, channels: rep.channels, peakDb: rep.peakDb, lufs: rep.lufs } : null;
+            audio = rep ? audioResult(rep) : null;
           } catch (e) { P.errors.push('聲音：' + e.message); }
         }
         if (doV && alive) {
@@ -571,7 +624,7 @@
         project: o.project.name, version: o.version.label, versionId: o.vid, fileName: o.version.fileName || '', fileKey: P.file || '',
         fps: player.exactFps, totalFrames: player.total, sens: $('#qcSens').value, res: Number($('#qcRes').value),
         stats: st ? Object.keys(st).reduce(function (a, k) { if (k !== 'dbg') a[k] = st[k]; return a; }, {}) : null,
-        audio: P.audio ? { thrDb: P.audio.thrDb, peakDb: P.audio.peakDb, lufs: P.audio.lufs, channels: P.audio.channels } : null,
+        audio: P.audio ? { rule: P.audio.rule || 'limit', thrDb: P.audio.thrDb, peakDb: P.audio.peakDb, lufs: P.audio.lufs, channels: P.audio.channels } : null,
         clean: C.clean, counts: { labels: C.total, hit: C.n.hit, type: C.n.type, miss: C.n.miss, skip: C.n.skip, fp: C.fp.length, extra: C.extra.length },
         falsePositives: C.fp.map(function (i) { var r = slim(P.issues[i]); r.inTC = player.tc(r.inF); return r; }),
         labels: C.labels.map(function (L) {
@@ -599,7 +652,7 @@
         var st = P.video && P.video.stats;
         sum += '<div class="qc-meta dim">' + (P.at ? '檢查時間 ' + new Date(P.at).toLocaleString('zh-TW', { hour12: false }) : '') +
           (st ? '・畫面 ' + st.frames + ' 格（分析 ' + st.analysisW + '×' + st.analysisH + (st.mode === 'seek' ? '，相容模式' : '') + (st.ms ? '，' + fmtEta(st.ms / 1000) : '') + '）' : '') +
-          (P.audio ? '・聲音上限 ' + P.audio.thrDb + ' dBFS' : '') + '</div>';
+          (P.audio ? (P.audio.rule === 'full1s' ? '・聲音標準：頂到 0 dBFS 超過 1 秒才算' : '・聲音上限 ' + P.audio.thrDb + ' dBFS') : '') + '</div>';
         if (P.file && o.fileKey() && P.file !== o.fileKey()) sum += '<div class="lv-warn" style="font-size:12px">⚠ 目前載入的檔案和上次檢查的不同，建議重新檢查。</div>';
         sum += '<div class="qc-chips"><button class="qc-chip ' + (!P.filter ? 'on' : '') + '" data-qf="*">全部 ' + P.issues.length + '</button>' +
           ORDER.filter(function (t) { return cnt[t]; }).map(function (t) {
@@ -757,6 +810,7 @@
       if (!alive || !saved || P.issues.length || P.running) return;
       P.video = saved.video || null; P.audio = saved.audio || null; P.at = saved.at; P.file = saved.file;
       merge(); render(); o.onUpdate();
+      applyRule(true);
     });
 
     return {
@@ -767,9 +821,10 @@
       label: function (i) { var it = P.issues[i]; return it ? (TYPES[it.type] || {}).label + '　' + it.detail : ''; },
       rerender: function () { render(); o.onUpdate(); },
       // 聲音分頁單獨分析的結果，放進檢查清單（畫面結果保留）
+      audioRuleChanged: function () { ruleUI(); applyRule(true); },
       useAudio: function (rep) {
         if (P.running) return;
-        P.audio = { issues: audioIssues(rep, player.exactFps), thrDb: rep.thrDb, channels: rep.channels, peakDb: rep.peakDb, lufs: rep.lufs };
+        P.audio = audioResult(rep);
         P.at = P.at || Date.now(); P.file = P.file || o.fileKey();
         merge(); render(); o.onUpdate();
         RT.fileStore.set('qc:' + o.vid, { at: P.at, file: P.file, video: P.video, audio: P.audio });
@@ -781,7 +836,7 @@
   };
 
   RT.qc = {
-    TYPES: TYPES, scanVideo: scanVideo, audioIssues: audioIssues, shapesFor: shapesFor, firstFrame: firstFrame,
+    TYPES: TYPES, scanVideo: scanVideo, audioIssues: audioIssues, audioRule: audioRule, setAudioRule: setAudioRule, AUD_RULES: AUD_RULES, shapesFor: shapesFor, firstFrame: firstFrame,
     parseLabels: parseLabels, compareLabels: compareLabels, tagFor: tagFor,
     running: function () { return !!job; },
     cancel: function () { if (job) { job.cancelled = true; try { job.w.postMessage({ type: 'cancel' }); } catch (e) { /* ignore */ } } }

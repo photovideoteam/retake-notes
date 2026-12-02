@@ -288,7 +288,7 @@
   RT.analyzeAudio = async function (buffer, thrDb, onProgress) {
     var sr = buffer.sampleRate, nch = buffer.numberOfChannels, len = buffer.length;
     var thr = Math.pow(10, thrDb / 20), clipLin = 0.99989; // 約 -0.001 dBFS 視為爆音（數位滿格）
-    var peak = [], tpk = [], clipSamples = [], hits = [], clipList = [], flats = [];
+    var peak = [], tpk = [], clipSamples = [], hits = [], clipList = [], flats = [], touches = []; // touches：頂到 0 dBFS 的區段（含單一樣本）
     var ENV = 1200, env = new Float32Array(ENV), envStep = Math.max(1, len / ENV);
     var mergeSec = 0.25;
     // 同一聲道、時間接近的合成一段
@@ -324,6 +324,7 @@
         } else if (clipRun) {
           // 連續 2 個以上滿格才算爆音（單一樣本剛好到 0 dBFS 多半是正規化）
           if (clipRun >= 2) addRun(clipList, c, clipStart, i - 1, 1);
+          addRun(touches, c, clipStart, i - 1, 1);
           clipRun = 0;
         }
         // 削波：連續 8 個以上相同數值（波形被削平，之後再降低音量也看得出來）
@@ -355,6 +356,7 @@
       }
       if (runStart >= 0) hits.push({ ch: c, start: runStart / sr, end: lastHit / sr, max: runMax });
       if (clipRun >= 2) addRun(clipList, c, clipStart, len - 1, 1);
+      if (clipRun) addRun(touches, c, clipStart, len - 1, 1);
       if (flatRun >= 7) addRun(flats, c, flatStart, len - 1, prev < 0 ? -prev : prev);
       peak.push(pk); tpk.push(Math.max(tp, pk)); clipSamples.push(clips);
 
@@ -406,6 +408,7 @@
       peakDb: peak.map(RT.toDb), truePeakDb: tpk.map(RT.toDb), clipSamples: clipSamples,
       lufs: lufs, shortTermMax: stMax, hits: hits, thrDb: thrDb,
       clips: clipList.sort(function (a, b) { return a.start - b.start; }),
+      touches: touches.sort(function (a, b) { return a.start - b.start; }),
       // 削波只有一兩處可能是低頻的波峰，不算
       flats: flats.filter(function (f) { return f.n >= 3; }).sort(function (a, b) { return a.start - b.start; }),
       env: env
