@@ -342,7 +342,7 @@
       '<div class="tool-list" id="qcList"><div class="empty">按「一鍵檢查」掃描整支影片：<br>' +
         '<b>畫面</b>：夾格／閃格、空白格、缺格、重複格、疑似跳格、局部閃爍（破面）、雜點（firefly）、雜訊突增、缺貼圖（洋紅色）。<br>' +
         '<b>聲音</b>：爆音（滿格）、削波、超過上限。<br>結果會列在這裡並標在時間軸上，點一下跳到那一格並框出位置，也可以直接加為註記。<br>' +
-        '<span class="dim">比對標註：在有問題的地方下註記，開頭寫【夾格】【髒格】【雜點】【雜訊】【跳格】【重複格】【缺貼圖】【爆音】等標籤（沒問題的影片寫【正常】），檢查後會自動比對抓到、漏抓與誤報。</span><br>' +
+        '<b>比對標註</b>：在有問題的地方下註記，開頭寫【夾格】【髒格】【雜點】【雜訊】【跳格】【重複格】【缺貼圖】【爆音】等標籤（沒問題的影片寫【正常】），檢查後會自動比對抓到、漏抓與誤報。<br>' +
         '<span class="dim">分析在你的電腦上進行，不會上傳影片。1080p 影片大約是播放時間的 0.5–2 倍。</span></div></div>';
 
     var sens = localStorage.getItem('rt_qc_sens') || 'mid', res = localStorage.getItem('rt_qc_res') || '1920';
@@ -465,7 +465,14 @@
       if (!P.cmp && P.filter && P.filter.charAt(0) === '@') P.filter = null;
     }
     function cmpHTML() {
-      var C = P.cmp; if (!C) return '';
+      var C = P.cmp;
+      if (!C) {
+        if (!o.getNotes || !(P.video || P.audio)) return '';
+        return '<div class="qc-cmp"><div><b>比對標註</b> <span class="dim">（這個版本還沒有標籤註記）</span></div>' +
+          '<div class="dim" style="font-size:12px;line-height:1.6">想知道檢查準不準：到「註記」分頁，在有問題的那一格下註記，開頭寫標籤，例如 <b>【雜點】左上角兩顆亮點</b>。' +
+          '可用的標籤：【夾格】【髒格】【雜點】【雜訊】【跳格】【重複格】【缺貼圖】【空白格】【爆音】；整支沒問題就在第一格寫【正常】。' +
+          '標好後回到這個分頁，就會自動列出抓到、漏抓和誤報（不用重新檢查）。</div></div>';
+      }
       var chip = function (f, label, n, tip) {
         return '<button class="qc-chip ' + (P.filter === f ? 'on' : '') + '" data-qf="' + f + '" title="' + esc(tip) + '">' + label + ' ' + n + '</button>';
       };
