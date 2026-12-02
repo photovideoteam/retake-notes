@@ -11,6 +11,7 @@
     gap: { label: '缺格', color: '#ff4466', tip: '檔案的時間不連續，少了格' },
     magenta: { label: '缺貼圖', color: '#ff3df5', tip: '洋紅色（#FF00FF）區塊，通常是找不到貼圖' },
     glitch: { label: '局部閃爍', color: '#ffb21e', tip: '畫面某一塊只在一格不一樣：破面、物件消失、陰影閃爍' },
+    pop: { label: '物件消失／出現', color: '#ff8a3d', tip: '某個物件在兩格之間突然不見或冒出來，之後一直維持：常見於算圖時圖層、物件開錯或漏開' },
     firefly: { label: '雜點', color: '#ffe14d', tip: '只出現一格的孤立亮點或黑點（firefly、NaN）' },
     noise: { label: '雜訊突增', color: '#ffb21e', tip: '某幾格的雜訊明顯比前後多' },
     dup: { label: '重複格', color: '#4c9dff', tip: '畫面在動，卻有連續相同的格' },
@@ -19,7 +20,7 @@
     aflat: { label: '削波', color: '#ff8a3d', audio: true, tip: '波形被削平：曾經爆掉後再把音量調小' },
     aover: { label: '超過上限', color: '#ffb21e', audio: true, tip: '峰值超過你設定的上限' }
   };
-  var ORDER = ['flash', 'blank', 'gap', 'magenta', 'glitch', 'firefly', 'noise', 'dup', 'skip', 'aclip', 'aflat', 'aover'];
+  var ORDER = ['flash', 'blank', 'gap', 'magenta', 'glitch', 'pop', 'firefly', 'noise', 'dup', 'skip', 'aclip', 'aflat', 'aover'];
   var SEV_RANK = { err: 0, warn: 1, info: 2 };
   var WHOLE = { flash: 1, blank: 1, gap: 1, dup: 1, skip: 1, noise: 1 };
 
@@ -180,7 +181,8 @@
    * 註記開頭寫【夾格】【雜點】…（可以連寫好幾個）；【正常】表示這支影片沒有問題；【QC】是系統自動加的，不算。 */
   var LABELS = [
     { re: /夾格|閃格|插格/, name: '夾格', types: ['flash', 'blank', 'glitch', 'gap'] },
-    { re: /髒格|破面|閃爍|跳面|穿模/, name: '髒格', types: ['glitch', 'flash', 'firefly', 'noise', 'magenta'] },
+    { re: /髒格|破面|閃爍|跳面|穿模/, name: '髒格', types: ['glitch', 'pop', 'flash', 'firefly', 'noise', 'magenta'] },
+    { re: /物件消失|物件出現|消失|多出|圖層|物件/, name: '物件消失', types: ['pop', 'glitch'] },
     { re: /雜點|亮點|黑點|白點|firefly|螢火/i, name: '雜點', types: ['firefly', 'glitch', 'noise'] },
     { re: /雜訊|噪點|噪訊|noise/i, name: '雜訊', types: ['noise', 'firefly', 'glitch'] },
     { re: /重複格|重格|卡格|停格/, name: '重複格', types: ['dup'] },
@@ -192,7 +194,7 @@
   var CLEAN_RE = /^(正常|乾淨|OK|無問題|沒問題)$/i;
   var FP_RE = /^(誤報|誤判|不是問題|非錯誤)$/;
   // 檢查項目 → 「是錯誤」時寫的標籤
-  var TAG = { flash: '夾格', blank: '空白格', gap: '缺格', magenta: '缺貼圖', glitch: '髒格', firefly: '雜點', noise: '雜訊', dup: '重複格', skip: '跳格', aclip: '爆音', aflat: '爆音', aover: '爆音' };
+  var TAG = { flash: '夾格', blank: '空白格', gap: '缺格', magenta: '缺貼圖', glitch: '髒格', pop: '物件消失', firefly: '雜點', noise: '雜訊', dup: '重複格', skip: '跳格', aclip: '爆音', aflat: '爆音', aover: '爆音' };
   function tagFor(type) { return TAG[type] || ((TYPES[type] || {}).label) || type; }
   function noteBox(n) {
     var ds = n.drawing;

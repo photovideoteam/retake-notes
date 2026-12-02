@@ -297,6 +297,7 @@ const SC = 4;            // 小圖縮小倍數（算差異用）
 const BX = 16, BY = 9;   // 局部閃爍的區塊
 const NX = 8, NY = 6;    // 雜訊估算的區塊
 const MX = 32, MY = 18;  // 洋紅色偵測的格子
+const PX = 48, PY = 27, PR = 3, PW = 10; // 物件突然消失／出現：細格子、對位搜尋範圍、快速移動的搜尋範圍（小圖像素）
 
 function Analyzer(W, H, total, sens) {
   this.W = W; this.H = H;
@@ -333,7 +334,98 @@ function Analyzer(W, H, total, sens) {
   for (let y = 0; y < H; y++) this.mcy[y] = Math.min(MY - 1, Math.floor(y * MY / H));
   this.flat = new Uint8Array(this.sw * this.sh);
   this.lastIdx = null;
+  // 細格子（物件突然消失／出現）
+  this.pcx0 = new Int32Array(PX + 1); for (let i = 0; i <= PX; i++) this.pcx0[i] = Math.floor(i * this.sw / PX);
+  this.pcy0 = new Int32Array(PY + 1); for (let i = 0; i <= PY; i++) this.pcy0[i] = Math.floor(i * this.sh / PY);
+  this.spx = new Uint8Array(this.sw); this.spy = new Uint8Array(this.sh);
+  for (let x = 0; x < this.sw; x++) this.spx[x] = Math.min(PX - 1, Math.floor(x * PX / this.sw));
+  for (let y = 0; y < this.sh; y++) this.spy[y] = Math.min(PY - 1, Math.floor(y * PY / this.sh));
+  this.pcount = new Float32Array(PX * PY);
+  for (let y = 0; y < this.sh; y++) for (let x = 0; x < this.sw; x++) this.pcount[this.spx[x] + PX * this.spy[y]]++;
+  this.pfd = new Float32Array(4 * PX * PY); // 最近 4 格：每個細格子和前一格的差異（未對位）
+  this.pop = new Map();
+  this.hx = 0; this.hy = 0; // 上一次找到的位移（先試這個，比較快）
 }
+
+// 搜尋順序：由近到遠
+const OFFS = {};
+function offsets(R) {
+  if (!OFFS[R]) {
+    const o = [];
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) o.push([dx, dy]);
+    o.sort((a, b) => (a[0] * a[0] + a[1] * a[1]) - (b[0] * b[0] + b[1] * b[1]));
+    OFFS[R] = o;
+  }
+  return OFFS[R];
+}
+
+// 細格子 i 在 p 的內容，到 q 的 ±R 範圍內找最像的位置；差異到 cap 就不再算（只想知道「有沒有低於 cap」）
+Analyzer.prototype.mc1 = function (p, q, i, R, cap) {
+  const sw = this.sw, sh = this.sh, cx = i % PX, cy = (i / PX) | 0;
+  const x0 = this.pcx0[cx], x1 = this.pcx0[cx + 1], y0 = this.pcy0[cy], y1 = this.pcy0[cy + 1];
+  const area = (x1 - x0) * (y1 - y0);
+  if (area <= 0) return 0;
+  let best = cap * area, bx = 0, by = 0;
+  const tryOff = (dx, dy) => {
+    if (y0 + dy < 0 || y1 + dy > sh || x0 + dx < 0 || x1 + dx > sw) return;
+    let s = 0;
+    for (let y = y0; y < y1 && s < best; y++) {
+      const r = y * sw, r2 = (y + dy) * sw + dx;
+      for (let x = x0; x < x1; x++) { const v = p[r + x] - q[r2 + x]; s += v < 0 ? -v : v; }
+    }
+    if (s < best) { best = s; bx = dx; by = dy; }
+  };
+  if (Math.abs(this.hx) <= R && Math.abs(this.hy) <= R) tryOff(this.hx, this.hy);
+  const o = offsets(R);
+  for (let k = 0; k < o.length; k++) tryOff(o[k][0], o[k][1]);
+  if (best >= cap * area) return cap; // 沒有低於 cap 的位置（直接回傳 cap，避免除法誤差變成「略低於 cap」）
+  this.hx = bx; this.hy = by;
+  return best / area;
+};
+
+// 對位後的差異（雙向取大）：移動中的東西找得到位置 → 小；突然消失或出現的東西找不到 → 大。結果最多到 cap
+Analyzer.prototype.mc = function (a, b, i, R, cap) {
+  const u = this.mc1(a, b, i, R, cap);
+  return u >= cap ? cap : Math.max(u, this.mc1(b, a, i, R, cap));
+};
+
+// 第 c 格（和前一格比）：這一格對不起來、之後一直維持、前後格和周圍都對得起來、附近也找不到移走的同一個東西
+Analyzer.prototype.popCheck = function (c) {
+  const NP = PX * PY, s = this.s, fd = this.pfd, E = 14 * s;
+  const fp = ((c - 1) % 4) * NP, fc = (c % 4) * NP, fn = ((c + 1) % 4) * NP;
+  const S2 = this.S[(c - 2) % 4], Sa = this.S[(c - 1) % 4], Sc = this.S[c % 4], Sn = this.S[(c + 1) % 4];
+  // 「對位後差異 ≤ cap」：沒對位就已經夠小的不用再算
+  const low = (f, A, B, j, cap) => f <= cap || this.mc(A, B, j, PR, cap) < cap;
+  const cells = [], det = [];
+  let emax = 0;
+  for (let i = 0; i < NP; i++) {
+    const p0 = fd[fc + i];
+    if (p0 < E) continue;
+    if (!low(fd[fn + i], Sn, Sc, i, Math.max(2, 0.15 * p0))) continue;   // 變了之後下一格穩定
+    if (this.mc(Sc, Sa, i, PR, E) < E) continue;                          // 對位後還是不一樣
+    const e = this.mc(Sc, Sa, i, PR, p0 + 1);
+    if (!low(fd[fn + i], Sn, Sc, i, Math.max(2, 0.15 * e))) continue;
+    if (!low(fd[fp + i], Sa, S2, i, 0.4 * e)) continue;                    // 變之前也穩定
+    const x = i % PX, y = (i / PX) | 0;
+    let hot = 0, bad = false;
+    for (let dy = -1; dy <= 1 && !bad; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= PX || yy >= PY) continue;
+      const j = yy * PX + xx;
+      // 周圍在前後格都要對得起來（不是一大片在亂動）
+      if (!low(fd[fp + j], Sa, S2, j, 0.2 * e) || !low(fd[fn + j], Sn, Sc, j, 0.2 * e)) { bad = true; break; }
+      if (!low(fd[fc + j], Sc, Sa, j, 0.5 * e)) hot++;
+    }
+    if (bad || hot > 2) continue;
+    if (this.mc(Sn, Sa, i, PR, 0.8 * e) < 0.8 * e) continue;               // 下一格又變回來 → 單格閃爍
+    if (this.mc(Sc, Sa, i, PW, 0.4 * e) < 0.4 * e) continue;               // 附近找得到 → 快速移動的小東西
+    cells.push(i); emax = Math.max(emax, e);
+    if (self.QC_DEBUG) det.push([i, Math.round(e)]);
+    if (cells.length > 40) break;
+  }
+  if (cells.length) this.pop.set(c, { cells, e: Math.round(emax * 10) / 10, det });
+};
 
 Analyzer.prototype.grow = function () {
   const cap = this.cap * 2;
@@ -442,6 +534,19 @@ Analyzer.prototype.push = function (frameIdx, rgba) {
     this.fireflies(k - 1);
   }
   if (k >= 3) this.d3[k - 1] = this.mad(S, this.S[(k - 3) % 4]);
+
+  // 物件突然消失／出現：先算每個細格子和前一格的差異（便宜），可疑的才在 popCheck 做對位比較
+  if (k >= 1) {
+    const prev = this.S[(k - 1) % 4], NP = PX * PY, fo = (k % 4) * NP, fd = this.pfd;
+    const spx = this.spx, spy = this.spy, pc = this.pcount;
+    fd.fill(0, fo, fo + NP);
+    for (let y = 0; y < sh; y++) {
+      const row = y * sw, cy = fo + PX * spy[y];
+      for (let x = 0; x < sw; x++) { const v = S[row + x] - prev[row + x]; fd[cy + spx[x]] += v < 0 ? -v : v; }
+    }
+    for (let i = 0; i < NP; i++) fd[fo + i] /= (pc[i] || 1);
+    if (k >= 3) this.popCheck(k - 1);
+  }
 };
 
 // 雜點：只出現在這一格、比周圍亮（或暗）很多的孤立小點
@@ -780,6 +885,20 @@ Analyzer.prototype.finish = function () {
     }
   }
 
+  // 6b. 物件突然消失／出現（例如圖層開錯：某個物件到某一格突然不見）
+  [...this.pop.keys()].sort((a, b) => a - b).forEach((c) => {
+    if (c < 2 || c >= n - 1 || flagged[c] || hard[c] || hard[c - 1] || solid[c] || trans(c) || trans(c - 1)) return;
+    const pp = this.pop.get(c);
+    if (pp.cells.length > PX * PY * 0.03) return; // 大範圍一起變：燈光或畫面本身的變化
+    if (pp.cells.length < 2 && pp.e < 40 * s) return; // 只有一小格又不明顯：多半是快速飛過的小東西
+    if (d[c] > 2 * d[c - 1] + 3) return; // 整個畫面突然大動（甩鏡、轉場）
+    // 前後是重複格、但鏡頭其實在動（24→30 fps 轉換）：這一格的移動量是兩格份，對位找不到
+    if (Math.min(d[c - 1], d[c + 1]) < 0.2 * d[c] && Math.max(c >= 2 ? d[c - 2] : 0, c + 2 < n ? d[c + 2] : 0) > 0.5 * d[c]) return;
+    add({ type: 'pop', sev: 'warn', inF: F(c - 1), outF: F(c), box: gridBoxes(pp.cells, PX, PY),
+      detail: `物件突然消失／出現：框起來的地方從這一格到下一格突然改變，之後就一直維持（畫面其他地方正常移動）。常見於算圖時圖層、物件或貼圖開錯或漏開` });
+    flagged[c] = 1;
+  });
+
   // 7. 雜訊突增
   const nzCtx = new Float32Array(n);
   for (let k = 0; k < n; k++) nzCtx[k] = wmed((j) => frameNz[j], k, 12);
@@ -897,6 +1016,6 @@ Analyzer.prototype.finish = function () {
     stats: { frames: n, firstFrame: n ? idx[0] : 0, lastFrame: n ? idx[n - 1] : 0, analysisW: this.W, analysisH: this.H, sens: this.sens,
       noise: Math.round(allNz * 10) / 10, motion: Math.round(mAll * 100) / 100, cuts, truncated: issues.length - out.length,
       dbg: self.QC_DEBUG ? { d: Array.from(d.slice(0, n)).map((v) => +v.toFixed(2)), motion: Array.from(motion.slice(0, n)).map((v) => +v.toFixed(2)), cut: Array.from(cut.slice(0, n)),
-        shot: Array.from(shotOf.slice(0, n)), ff: [...this.ff.entries()].map(([k, pts]) => [k, pts.map((p) => [p.x, p.y, p.v, p.c, Math.round(p.t)])]) } : undefined }
+        shot: Array.from(shotOf.slice(0, n)), pop: [...this.pop.entries()].map(([k, v]) => [k, v.cells.length, v.e, v.det]), bd: Array.from(this.bd.slice(0, n * NB)).map((v) => Math.round(v * 10) / 10), bd2: Array.from(this.bd2.slice(0, n * NB)).map((v) => Math.round(v * 10) / 10), ff: [...this.ff.entries()].map(([k, pts]) => [k, pts.map((p) => [p.x, p.y, p.v, p.c, Math.round(p.t)])]) } : undefined }
   };
 };
