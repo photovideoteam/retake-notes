@@ -584,5 +584,6 @@ label.chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer
 .qc-acts .btn.ghost { border: 1px solid var(--line2); color: var(--text2); }
 .qc-vd { font-size: 12px; }
 .qc-vd.real { color: var(--bad); }
-.qc-vd.fp { color: var(--text3); }
+.qc-vd.fp, .qc-vd.ign { color: var(--text3); }
+.qc-del:hover:not(:disabled) { border-color: var(--text3); }
 .qc-it.qc-isfp .qc-th, .qc-it.qc-isfp .qc-d { opacity: .5; }
