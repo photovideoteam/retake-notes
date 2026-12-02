@@ -288,7 +288,10 @@
   RT.analyzeAudio = async function (buffer, thrDb, onProgress) {
     var sr = buffer.sampleRate, nch = buffer.numberOfChannels, len = buffer.length;
     var thr = Math.pow(10, thrDb / 20), clipLin = 0.99989; // 約 -0.001 dBFS 視為爆音（數位滿格）
-    var peak = [], tpk = [], clipSamples = [], hits = [], clipList = [], flats = [], touches = []; // touches：頂到 0 dBFS 的區段（含單一樣本）
+    // 「頂到 0 dBFS」的容差（三種一起算，換容差不用重新分析）：AAC 壓縮後爆掉的地方常只剩 -0.2～-0.4 dBFS
+    var TOUCH_KEYS = ['0', '-0.1', '-0.3'], touchLin = [clipLin, Math.pow(10, -0.1 / 20), Math.pow(10, -0.3 / 20)];
+    var peak = [], tpk = [], clipSamples = [], hits = [], clipList = [], flats = [], touchesBy = {}; // 頂到 0 dBFS 的區段（依容差），相隔 0.25 秒內合成一段
+    TOUCH_KEYS.forEach(function (k) { touchesBy[k] = []; });
     var ENV = 1200, env = new Float32Array(ENV), envStep = Math.max(1, len / ENV);
     var mergeSec = 0.25;
     // 同一聲道、時間接近的合成一段
@@ -312,7 +315,7 @@
       var wgt = weights ? weights[c] : 1;
       // 峰值、爆音、超過上限的區段
       var runStart = -1, runMax = 0, lastHit = -1e9, mergeGap = Math.round(sr * 0.25);
-      var clipRun = 0, clipStart = 0, flatRun = 0, flatStart = 0, prev = 0;
+      var clipRun = 0, clipStart = 0, flatRun = 0, flatStart = 0, prev = 0, tRun = [0, 0, 0], tStart = [0, 0, 0];
       for (var i = 0; i < len; i++) {
         var v = x[i], a = v < 0 ? -v : v;
         if (a > pk) pk = a;
@@ -324,8 +327,11 @@
         } else if (clipRun) {
           // 連續 2 個以上滿格才算爆音（單一樣本剛好到 0 dBFS 多半是正規化）
           if (clipRun >= 2) addRun(clipList, c, clipStart, i - 1, 1);
-          addRun(touches, c, clipStart, i - 1, 1);
           clipRun = 0;
+        }
+        if (a >= touchLin[2] || tRun[2]) for (var tk = 0; tk < 3; tk++) {
+          if (a >= touchLin[tk]) { if (!tRun[tk]) tStart[tk] = i; tRun[tk]++; }
+          else if (tRun[tk]) { addRun(touchesBy[TOUCH_KEYS[tk]], c, tStart[tk], i - 1, 1); tRun[tk] = 0; }
         }
         // 削波：連續 8 個以上相同數值（波形被削平，之後再降低音量也看得出來）
         if (a >= 0.25 && a < clipLin && v === prev) { if (!flatRun) flatStart = i - 1; flatRun++; }
@@ -356,7 +362,7 @@
       }
       if (runStart >= 0) hits.push({ ch: c, start: runStart / sr, end: lastHit / sr, max: runMax });
       if (clipRun >= 2) addRun(clipList, c, clipStart, len - 1, 1);
-      if (clipRun) addRun(touches, c, clipStart, len - 1, 1);
+      for (var tk2 = 0; tk2 < 3; tk2++) if (tRun[tk2]) addRun(touchesBy[TOUCH_KEYS[tk2]], c, tStart[tk2], len - 1, 1);
       if (flatRun >= 7) addRun(flats, c, flatStart, len - 1, prev < 0 ? -prev : prev);
       peak.push(pk); tpk.push(Math.max(tp, pk)); clipSamples.push(clips);
 
@@ -408,7 +414,7 @@
       peakDb: peak.map(RT.toDb), truePeakDb: tpk.map(RT.toDb), clipSamples: clipSamples,
       lufs: lufs, shortTermMax: stMax, hits: hits, thrDb: thrDb,
       clips: clipList.sort(function (a, b) { return a.start - b.start; }),
-      touches: touches.sort(function (a, b) { return a.start - b.start; }),
+      touchesBy: TOUCH_KEYS.reduce(function (o, k) { o[k] = touchesBy[k].sort(function (a, b) { return a.start - b.start; }); return o; }, {}),
       // 削波只有一兩處可能是低頻的波峰，不算
       flats: flats.filter(function (f) { return f.n >= 3; }).sort(function (a, b) { return a.start - b.start; }),
       env: env

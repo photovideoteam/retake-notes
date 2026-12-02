@@ -166,7 +166,7 @@
               <div class="row wrap" style="gap:6px 10px">
                 <button class="btn sm" id="audMeterBtn">顯示音量表</button>
                 <label class="row" style="gap:6px;font-size:12.5px">上限 <select id="audThr" style="height:28px">${[0, -0.5, -1, -2, -3, -6].map((d) => `<option value="${d}">${d === 0 ? '0' : d} dBFS</option>`).join('')}</select></label>
-                <label class="row" style="gap:6px;font-size:12.5px" title="一鍵檢查和整段分析用哪一種標準判斷爆音">標準 <select id="audRule" style="height:28px"><option value="limit">依上限</option><option value="full1s">頂到 0 dBFS 超過 1 秒</option></select></label>
+                <label class="row" style="gap:6px;font-size:12.5px" title="一鍵檢查和整段分析用哪一種標準判斷爆音">標準 <select id="audRule" style="height:28px;max-width:190px">${RT.qc.ruleOptions()}</select></label>
                 <span class="sp"></span><button class="btn sm ghost" id="audReset">重設</button>
               </div>
               <div class="aud-live" id="audLive"></div>
@@ -1561,7 +1561,7 @@
       const clipTotal = rep.clipSamples.reduce((s, n) => s + n, 0);
       const aIss = RT.qc.audioIssues(rep, player.exactFps); // L、R 同時發生的算一段
       const nClip = aIss.filter((x) => x.type === 'aclip' && x.sev !== 'info').length, nFlat = aIss.filter((x) => x.type === 'aflat').length;
-      const full1s = RT.qc.audioRule() === 'full1s', nShort = (rep.touches || rep.clips || []).length;
+      const rule = RT.qc.audioRule(), full1s = rule !== 'limit', nShort = RT.qc.touchList(rep, rule).length;
       AUD.reportBad = full1s ? nClip > 0 : rep.clip;
       renderAudLive();
       const verdict = full1s ? (nClip ? ['lv-err', `有爆音：${nClip} 段頂到 0 dBFS 超過 1 秒`] : nShort ? ['lv-ok', '沒有超過 1 秒的爆音（有短暫頂到 0 dBFS，依目前標準不算錯誤）'] : ['lv-ok', '沒有頂到 0 dBFS（依目前標準正常）'])
