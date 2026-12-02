@@ -1666,33 +1666,8 @@
       renderNotes(); renderMarks(); updateFilterOptions();
       RT.toast(`已建立 ${done} 則註記${fail ? `，${fail} 則失敗` : ''}`, fail ? 'bad' : 'ok');
     }
-    // 檢查分頁上直接判斷「是錯誤／誤報」：存成標籤註記（誤報是內部註記、狀態「不修改」）
-    async function qcVerdict(it, real) {
-      if (!canComment) return;
-      const T = RT.qc.TYPES[it.type] || {};
-      const tag = RT.qc.tagFor(it.type);
-      const f = RT.qc.firstFrame(it);
-      const shapes = RT.qc.shapesFor(it, f);
-      let thumb = null;
-      if (player.loaded() && !T.audio) {
-        player.pause();
-        if (S.drawMode) setDrawMode(false);
-        await seekAndWait(f);
-        thumb = RT.captureFrame(vA, shapes, null, 480);
-      }
-      const note = {
-        versionId: vid, inFrame: f, outFrame: Math.max(f, it.outF),
-        text: real ? `【${tag}】${it.detail}` : `【誤報】【${tag}】${it.detail}`,
-        drawing: shapes.length ? shapes : null, pinX: null, pinY: null, assignee: '', dueDate: '',
-        internal: !real && isStaff, thumbData: thumb, attachData: []
-      };
-      if (!real && isStaff) note.status = '不修改';
-      const res = await RT.call('saveNote', { note });
-      if (thumb && res.note.thumbId) RT.putFileCache(res.note.thumbId, thumb);
-      S.notes.push(res.note);
-      renderNotes(); renderMarks(); updateFilterOptions();
-      if (QC) QC.rerender();
-    }
+    // 「是錯誤／誤報／刪除」的判斷存在檢查分頁裡（這台電腦），不建立註記。
+    // 舊版用標籤註記記錄的判斷，按「復原」時刪除那則註記。
     async function qcUnverdict(noteId) {
       if (!S.notes.some((n) => n.id === noteId)) return;
       await RT.call('deleteNote', { id: noteId });
@@ -1712,7 +1687,7 @@
       onAudioRule: () => { $('#audRule').value = RT.qc.audioRule(); if (AUD.report && pageAlive) renderReport(AUD.report); },
       seek: (f) => { if (player.loaded()) { player.pause(); player.seekFrame(f); } },
       toNote: qcToNote, batchNotes: qcBatchNotes,
-      verdict: canComment && !isGuest ? qcVerdict : null, unverdict: canComment && !isGuest ? qcUnverdict : null,
+      unverdict: canComment && !isGuest ? qcUnverdict : null,
       runAudio: (p) => runAudioScan(p),
       onUpdate: () => { renderMarks(); drawQC(); }
     });

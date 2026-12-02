@@ -300,23 +300,45 @@
     labels.sort(function (a, b) { return a.inF - b.inF; });
     return { labels: labels, clean: clean, fps: fps };
   }
+  // 檢查項目的識別碼（重新檢查後仍對得上）
+  function issueKey(it) { return it.type + '@' + it.inF; }
   // has: { video, audio } 這次有沒有檢查畫面／聲音
-  function compareLabels(issues, notes, has) {
+  // vd: 在檢查分頁按的判斷（只存在這台電腦）{ key: 'real' | 'fp' | 'ign' }
+  function compareLabels(issues, notes, has, vd) {
     var pl = parseLabels(notes);
-    if (!pl.labels.length && !pl.clean && !pl.fps.length) return null;
+    vd = vd || {};
+    var ign = [], ignSet = {};
+    issues.forEach(function (it, i) {
+      var k = vd[issueKey(it)];
+      if (k === 'ign') { ign.push(i); ignSet[i] = 1; }
+      else if (k === 'fp') pl.fps.push({ key: issueKey(it), types: [it.type], inF: it.inF, outF: it.inF, only: i });
+      else if (k === 'real') pl.labels.push({ key: issueKey(it), tag: tagFor(it.type), name: tagFor(it.type), types: [it.type], audio: !!(TYPES[it.type] && TYPES[it.type].audio),
+        inF: it.inF, outF: it.outF, box: it.box && it.box.length ? it.box[0] : null, text: it.detail, local: true, only: i });
+    });
+    pl.labels.sort(function (a, b) { return a.inF - b.inF; });
+    if (!pl.labels.length && !pl.clean && !pl.fps.length && !ign.length) return null;
     var used = {}, state = {};
+    ign.forEach(function (i) { state[i] = { kind: 'ign', key: issueKey(issues[i]) }; used[i] = 1; });
     // 標成誤報的項目
     pl.fps.forEach(function (M) {
       issues.forEach(function (it, i) {
+        if (ignSet[i] || (M.only !== undefined && M.only !== i)) return;
         if (it.inF > M.outF + 1 || it.outF < M.inF - 1) return;
         if (M.types && M.types.indexOf(it.type) < 0) return;
-        state[i] = { kind: 'fp', noteId: M.noteId }; used[i] = 1;
+        if (state[i] && state[i].key) return; // 這台電腦上的判斷優先
+        state[i] = { kind: 'fp', noteId: M.noteId, key: M.key }; used[i] = 1;
       });
     });
     pl.labels.forEach(function (L) {
       var tol = L.audio ? 3 : 2, a = L.inF - tol, b = L.outF + tol;
       var near = [];
+      if (L.only !== undefined) {
+        state[L.only] = { kind: 'real', key: L.key }; used[L.only] = 1;
+        L.near = L.matched = [L.only]; L.status = 'hit';
+        return;
+      }
       issues.forEach(function (it, i) {
+        if (ignSet[i]) return;
         if (it.inF > b || it.outF < a) return;
         if (L.types && !!(TYPES[it.type] && TYPES[it.type].audio) !== L.audio) return; // 畫面標籤只比畫面、聲音標籤只比聲音
         if (state[i] && state[i].kind === 'fp') return; // 已經標成誤報
@@ -330,6 +352,7 @@
     });
     var extra = [], fp = [];
     issues.forEach(function (it, i) {
+      if (ignSet[i]) return;
       if (state[i] && state[i].kind === 'fp') { fp.push(i); return; }
       if (used[i] || it.sev === 'info') return;
       if (TYPES[it.type] && TYPES[it.type].audio ? !has.audio : !has.video) return;
@@ -338,7 +361,7 @@
     var n = { hit: 0, type: 0, miss: 0, skip: 0 };
     pl.labels.forEach(function (L) { n[L.status]++; });
     var total = n.hit + n.type + n.miss;
-    return { labels: pl.labels, clean: pl.clean, extra: extra, fp: fp, state: state, n: n, total: total, recall: total ? (n.hit + n.type) / total : null };
+    return { labels: pl.labels, clean: pl.clean, extra: extra, fp: fp, ign: ign, ignSet: ignSet, state: state, n: n, total: total, recall: total ? (n.hit + n.type) / total : null };
   }
 
   /* ---------------- 縮圖（用另一個隱藏的播放器，不影響正在看的畫面） ---------------- */
@@ -400,7 +423,10 @@
   RT.qcPanel = function (o) {
     var $ = function (s) { return o.root.querySelector(s); };
     var esc = RT.esc, player = o.player;
-    var P = { video: null, audio: null, issues: [], filter: null, sel: -1, selL: -1, cmp: null, show: true, running: false, at: 0, file: null, errors: [] };
+    var P = { video: null, audio: null, issues: [], filter: null, sel: -1, selL: -1, cmp: null, show: true, running: false, at: 0, file: null, errors: [], vd: {} };
+    // 「是錯誤／誤報／刪除」的判斷：只存在這台電腦，不會建立註記
+    function saveVd() { RT.fileStore.set('qcvd:' + o.vid, P.vd); }
+    function isIgn(i) { return !!(P.cmp && P.cmp.ignSet[i]); }
     var thumbs = new Thumbs(o.getSrc, player.exactFps);
     var io = null, alive = true;
 
@@ -482,16 +508,22 @@
     });
     $('#qcList').addEventListener('click', async function (e) {
       var vb = e.target.closest('[data-qv]');
-      if (vb && o.verdict) {
+      if (vb) {
         var vi = Number(vb.dataset.vi), it0 = P.issues[vi];
-        if (!it0 || vb.disabled) return;
-        vb.parentNode.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
-        vb.textContent = '儲存中…';
-        try { await o.verdict(it0, vb.dataset.qv === '1'); } catch (er) { RT.fail(er); render(); return; }
-        if (!alive) return;
+        if (!it0) return;
+        P.vd[issueKey(it0)] = vb.dataset.qv;
+        saveVd();
+        if (P.sel === vi && vb.dataset.qv === 'ign') P.sel = -1;
+        render(); o.onUpdate();
         // 跳到下一個還沒判斷的項目
         var nx = visible().find(function (x) { return x.i > vi && !(P.cmp && P.cmp.state[x.i]); });
         if (nx) select(nx.i, true);
+        return;
+      }
+      var kb = e.target.closest('[data-qk]');
+      if (kb) {
+        delete P.vd[kb.dataset.qk];
+        saveVd(); render(); o.onUpdate();
         return;
       }
       var ub = e.target.closest('[data-qu]');
@@ -569,7 +601,9 @@
       P.issues = list;
     }
     function visible() {
-      var all = P.issues.map(function (it, i) { return { it: it, i: i }; }), f = P.filter;
+      var f = P.filter;
+      if (f === '@ign') return P.issues.map(function (it, i) { return { it: it, i: i }; }).filter(function (x) { return isIgn(x.i); });
+      var all = P.issues.map(function (it, i) { return { it: it, i: i }; }).filter(function (x) { return !isIgn(x.i); }); // 刪除的項目不顯示
       if (!f) return all;
       if (f.charAt(0) !== '@') return all.filter(function (x) { return x.it.type === f; });
       var C = P.cmp, s = {};
@@ -585,22 +619,22 @@
       return P.cmp.labels.map(function (L, k) { return { L: L, k: k }; }).filter(function (x) { return '@' + x.L.status === P.filter; });
     }
     function computeCmp() {
-      P.cmp = o.getNotes && (P.video || P.audio) ? compareLabels(P.issues, o.getNotes(), { video: !!P.video, audio: !!P.audio }) : null;
-      if (!P.cmp && P.filter && P.filter.charAt(0) === '@') P.filter = null;
+      P.cmp = P.video || P.audio ? compareLabels(P.issues, o.getNotes ? o.getNotes() : [], { video: !!P.video, audio: !!P.audio }, P.vd) : null;
+      if (P.filter && P.filter.charAt(0) === '@' && (!P.cmp || (P.filter === '@ign' && !P.cmp.ign.length))) P.filter = null;
     }
     function cmpHTML() {
       var C = P.cmp;
       if (!C) {
         if (!o.getNotes || !(P.video || P.audio)) return '';
         return '<div class="qc-cmp"><div><b>比對標註</b> <span class="dim">（還沒有判斷任何項目）</span></div>' +
-          '<div class="dim" style="font-size:12px;line-height:1.6">想讓檢查越來越準：在下面每一項按 <b>✓ 是錯誤</b> 或 <b>✗ 誤報</b>（會自動記錄成標籤註記）。' +
+          '<div class="dim" style="font-size:12px;line-height:1.6">在下面每一項按 <b>✓ 是錯誤</b>、<b>✗ 誤報</b> 或 <b>🗑 刪除</b>（不是錯誤、只是比較極端的鏡頭運動或特效，不想再看到）。判斷只存在這台電腦，<b>不會</b>建立註記；要讓廠商知道的，再按「＋註記」。' +
           '系統<b>沒抓到</b>的錯誤，再到「註記」分頁下註記，開頭寫標籤，例如 <b>【雜點】左上角兩顆亮點</b>（可用：【夾格】【髒格】【雜點】【雜訊】【跳格】【重複格】【缺貼圖】【空白格】【爆音】）；整支沒問題就在第一格寫【正常】。</div></div>';
       }
       var chip = function (f, label, n, tip) {
         return '<button class="qc-chip ' + (P.filter === f ? 'on' : '') + '" data-qf="' + f + '" title="' + esc(tip) + '">' + label + ' ' + n + '</button>';
       };
       var info = [];
-      if (C.total) info.push('你標了 ' + C.total + ' 處');
+      if (C.total) info.push('已確認／標註 ' + C.total + ' 處');
       if (C.clean) info.push('標記為正常');
       if (C.n.skip) info.push(C.n.skip + ' 處這次沒檢查');
       return '<div class="qc-cmp"><div class="row" style="gap:6px"><b>比對標註</b><span class="dim">' + info.join('・') + '</span><span class="sp"></span>' +
@@ -610,7 +644,8 @@
           chip('@type', '🔶 類型不同', C.n.type, '你標的地方系統有列出，但歸成別的類型') +
           chip('@miss', '❌ 漏抓', C.n.miss, '你標的地方，系統沒有列出任何項目') : '') +
         chip('@fp', '✗ 誤報', C.fp.length, '你按了「誤報」的項目') +
-        chip('@extra', '⚠ 未確認', C.extra.length, '系統列出、但你還沒判斷的項目（不含「提示」）。在每一項按「✓ 是錯誤」或「✗ 誤報」。') +
+        chip('@extra', '⚠ 未確認', C.extra.length, '系統列出、但你還沒判斷的項目（不含「提示」）。在每一項按「✓ 是錯誤」、「✗ 誤報」或「🗑 刪除」。') +
+        (C.ign.length ? chip('@ign', '🗑 已刪除', C.ign.length, '你按了「刪除」的項目，不會顯示在清單、時間軸和畫面上。點這裡可以看到並復原。') : '') +
         '</div>' +
         '<div class="dim" style="font-size:12px">' + (C.recall !== null ? '抓到率 ' + Math.round(C.recall * 100) + '%（' + (C.n.hit + C.n.type) + ' / ' + C.total + '）・' : '') +
           '誤報 ' + C.fp.length + ' 項・未確認 ' + C.extra.length + ' 項</div>' +
@@ -648,10 +683,11 @@
         fps: player.exactFps, totalFrames: player.total, sens: $('#qcSens').value, res: Number($('#qcRes').value),
         stats: st ? Object.keys(st).reduce(function (a, k) { if (k !== 'dbg') a[k] = st[k]; return a; }, {}) : null,
         audio: P.audio ? { rule: P.audio.rule || 'limit', thrDb: P.audio.thrDb, peakDb: P.audio.peakDb, lufs: P.audio.lufs, channels: P.audio.channels } : null,
-        clean: C.clean, counts: { labels: C.total, hit: C.n.hit, type: C.n.type, miss: C.n.miss, skip: C.n.skip, fp: C.fp.length, extra: C.extra.length },
+        clean: C.clean, counts: { labels: C.total, hit: C.n.hit, type: C.n.type, miss: C.n.miss, skip: C.n.skip, fp: C.fp.length, extra: C.extra.length, ignored: C.ign.length },
         falsePositives: C.fp.map(function (i) { var r = slim(P.issues[i]); r.inTC = player.tc(r.inF); return r; }),
+        ignored: C.ign.map(function (i) { var r = slim(P.issues[i]); r.inTC = player.tc(r.inF); return r; }),
         labels: C.labels.map(function (L) {
-          return { tag: L.tag, name: L.name, inF: L.inF, outF: L.outF, inTC: player.tc(L.inF), box: L.box, text: L.text, status: L.status,
+          return { tag: L.tag, name: L.name, inF: L.inF, outF: L.outF, inTC: player.tc(L.inF), box: L.box, text: L.text, status: L.status, source: L.local ? 'verdict' : 'note',
             found: L.near.map(function (i) { return slim(P.issues[i]); }) };
         }),
         extra: C.extra.map(function (i) { var r = slim(P.issues[i]); r.inTC = player.tc(r.inF); return r; })
@@ -666,8 +702,8 @@
     function render() {
       if (!alive) return;
       computeCmp();
-      var cnt = {}, sev = { err: 0, warn: 0, info: 0 };
-      P.issues.forEach(function (x) { cnt[x.type] = (cnt[x.type] || 0) + 1; sev[x.sev]++; });
+      var cnt = {}, sev = { err: 0, warn: 0, info: 0 }, nShow = 0;
+      P.issues.forEach(function (x, i) { if (isIgn(i)) return; nShow++; cnt[x.type] = (cnt[x.type] || 0) + 1; sev[x.sev]++; });
       var has = P.video || P.audio;
       $('#qcBar').classList.toggle('hidden', !P.issues.length);
       var sum = '';
@@ -677,7 +713,7 @@
           (st ? '・畫面 ' + st.frames + ' 格（分析 ' + st.analysisW + '×' + st.analysisH + (st.mode === 'seek' ? '，相容模式' : '') + (st.ms ? '，' + fmtEta(st.ms / 1000) : '') + '）' : '') +
           (P.audio ? (P.audio.rule && P.audio.rule !== 'limit' ? '・聲音標準：' + (AUD_RULES[P.audio.rule] || AUD_RULES['full1s:-0.3']).label : '・聲音上限 ' + P.audio.thrDb + ' dBFS') : '') + '</div>';
         if (P.file && o.fileKey() && P.file !== o.fileKey()) sum += '<div class="lv-warn" style="font-size:12px">⚠ 目前載入的檔案和上次檢查的不同，建議重新檢查。</div>';
-        sum += '<div class="qc-chips"><button class="qc-chip ' + (!P.filter ? 'on' : '') + '" data-qf="*">全部 ' + P.issues.length + '</button>' +
+        sum += '<div class="qc-chips"><button class="qc-chip ' + (!P.filter ? 'on' : '') + '" data-qf="*">全部 ' + nShow + '</button>' +
           ORDER.filter(function (t) { return cnt[t]; }).map(function (t) {
             return '<button class="qc-chip ' + (P.filter === t ? 'on' : '') + '" data-qf="' + t + '" title="' + esc(TYPES[t].tip) + '"><i style="background:' + TYPES[t].color + '"></i>' + TYPES[t].label + ' ' + cnt[t] + '</button>';
           }).join('') + '</div>';
@@ -689,7 +725,7 @@
       if (P.errors.length) sum += P.errors.map(function (e) { return '<div class="err" style="font-size:12.5px">' + esc(e) + '</div>'; }).join('');
       $('#qcSummary').innerHTML = sum;
       var tabCnt = o.tabCnt;
-      if (tabCnt) tabCnt.innerHTML = !has ? '' : sev.err ? '<b class="bad-n">' + sev.err + '</b>' : P.issues.length ? '<b class="warn-n">' + P.issues.length + '</b>' : '✓';
+      if (tabCnt) tabCnt.innerHTML = !has ? '' : sev.err ? '<b class="bad-n">' + sev.err + '</b>' : nShow ? '<b class="warn-n">' + nShow + '</b>' : '✓';
 
       var list = visible();
       if (!has) return;
@@ -714,14 +750,18 @@
         var range = it.outF > it.inF ? '<span class="dim mono">→ ' + player.tc(it.outF) + '</span>' : '';
         var vs = P.cmp && P.cmp.state[x.i];
         var acts = '';
-        if (o.verdict) {
-          acts = '<div class="qc-acts">' + (!vs
-            ? '<button class="btn sm qc-yes" data-qv="1" data-vi="' + x.i + '" title="這是真的錯誤（會建立一則標籤註記）">✓ 是錯誤</button>' +
-              '<button class="btn sm qc-no" data-qv="0" data-vi="' + x.i + '" title="這不是錯誤（例如特效、設計本來就這樣）">✗ 誤報</button>'
-            : '<span class="qc-vd ' + vs.kind + '">' + (vs.kind === 'fp' ? '✗ 已標為誤報' : '✓ 已確認是錯誤') + '</span>' +
-              '<button class="btn sm ghost" data-qu="' + esc(vs.noteId) + '" title="取消這個判斷（刪除對應的標籤註記）">復原</button>') + '</div>';
+        if (!vs) {
+          acts = '<div class="qc-acts">' +
+            '<button class="btn sm qc-yes" data-qv="real" data-vi="' + x.i + '" title="這是真的錯誤（只記在檢查分頁；要讓廠商知道請按「＋註記」）">✓ 是錯誤</button>' +
+            '<button class="btn sm qc-no" data-qv="fp" data-vi="' + x.i + '" title="系統判斷錯了，這不是錯誤（例如特效、設計本來就這樣）。會記錄下來，用來調整檢查">✗ 誤報</button>' +
+            '<button class="btn sm qc-del" data-qv="ign" data-vi="' + x.i + '" title="從清單拿掉，不算錯誤也不算誤報（例如比較極端的鏡頭運動、動態、粒子）。可以在「🗑 已刪除」復原">🗑 刪除</button></div>';
+        } else {
+          var vtxt = { real: '✓ 已確認是錯誤', fp: '✗ 已標為誤報', ign: '🗑 已刪除' }[vs.kind];
+          var undo = vs.key ? '<button class="btn sm ghost" data-qk="' + esc(vs.key) + '" title="取消這個判斷">復原</button>'
+            : o.unverdict && vs.noteId ? '<button class="btn sm ghost" data-qu="' + esc(vs.noteId) + '" title="取消這個判斷（刪除對應的標籤註記）">復原</button>' : '';
+          acts = '<div class="qc-acts"><span class="qc-vd ' + vs.kind + '">' + vtxt + (vs.noteId ? '<span class="dim">（註記）</span>' : '') + '</span>' + undo + '</div>';
         }
-        return '<div class="qc-it lv-' + it.sev + (x.i === P.sel ? ' sel' : '') + (vs && vs.kind === 'fp' ? ' qc-isfp' : '') + '" data-qi="' + x.i + '">' +
+        return '<div class="qc-it lv-' + it.sev + (x.i === P.sel ? ' sel' : '') + (vs && (vs.kind === 'fp' || vs.kind === 'ign') ? ' qc-isfp' : '') + '" data-qi="' + x.i + '">' +
           (T.audio ? '<div class="qc-th qc-th-a">♪</div>' : '<img class="qc-th" data-th="' + x.i + '" alt="">') +
           '<div class="qc-b"><div class="qc-h"><span class="qc-tag" style="--c:' + T.color + '">' + T.label + '</span><span class="mono">' + player.tc(it.inF) + '</span>' + range +
           '<span class="sp"></span>' + (o.canComment ? '<button class="btn sm ghost" data-qn="' + x.i + '" title="把這個項目加為註記（自動帶入時間與圈選位置，可以先修改說明）">＋註記</button>' : '') + '</div>' +
@@ -829,6 +869,11 @@
     }
 
     // 上次的結果（只存在這台電腦）
+    RT.fileStore.get('qcvd:' + o.vid).then(function (vd) {
+      if (!alive || !vd) return;
+      Object.keys(vd).forEach(function (k) { if (!(k in P.vd)) P.vd[k] = vd[k]; });
+      if (P.issues.length) { render(); o.onUpdate(); }
+    });
     RT.fileStore.get('qc:' + o.vid).then(function (saved) {
       if (!alive || !saved || P.issues.length || P.running) return;
       P.video = saved.video || null; P.audio = saved.audio || null; P.at = saved.at; P.file = saved.file;
@@ -860,7 +905,7 @@
 
   RT.qc = {
     TYPES: TYPES, scanVideo: scanVideo, audioIssues: audioIssues, audioRule: audioRule, setAudioRule: setAudioRule, AUD_RULES: AUD_RULES, ruleOptions: ruleOptions, touchList: touchList, shapesFor: shapesFor, firstFrame: firstFrame,
-    parseLabels: parseLabels, compareLabels: compareLabels, tagFor: tagFor,
+    parseLabels: parseLabels, compareLabels: compareLabels, tagFor: tagFor, issueKey: issueKey,
     running: function () { return !!job; },
     cancel: function () { if (job) { job.cancelled = true; try { job.w.postMessage({ type: 'cancel' }); } catch (e) { /* ignore */ } } }
   };
