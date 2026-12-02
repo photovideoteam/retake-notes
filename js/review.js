@@ -1079,7 +1079,9 @@
       $$('.rv-side [data-pane]').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== tab));
       if (tab === 'subs') scrollCurCue();
       if (tab === 'audio' && S.drawEnv) requestAnimationFrame(S.drawEnv);
+      const was = S.tab;
       S.tab = tab;
+      if (tab === 'qc' && was !== 'qc' && QC) QC.rerender(); // 註記可能改過，重新比對標註
       drawQC();
     }
     $('#sideTabs').onclick = (e) => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); };
@@ -1656,7 +1658,7 @@
     };
     QC = RT.qcPanel({
       root: $('#qcPane'), player, vid, version, project, tabCnt: $('#tabCntQc'),
-      getSrc: () => S.src, fileKey, canComment, isActive: () => S.tab === 'qc',
+      getSrc: () => S.src, fileKey, canComment, isActive: () => S.tab === 'qc', getNotes: () => S.notes,
       audioThr: () => AUD.thr,
       seek: (f) => { if (player.loaded()) { player.pause(); player.seekFrame(f); } },
       toNote: qcToNote, batchNotes: qcBatchNotes,
