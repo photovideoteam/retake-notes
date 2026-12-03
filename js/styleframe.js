@@ -429,7 +429,8 @@
     document.title = `${frame.fileName} · ${project.name} — ${cfg.SITE_NAME || 'Retake Notes'}`;
     const backHref = `#/p/${esc(project.id)}?tab=sf&date=${esc(frame.frameDate)}`;
 
-    const S = { notes: data.notes, sel: q.note || null, attach: [], drawMode: false, zoom: 'fit', filters: { status: new Set(RTCore.NOTE_STATUS), q: '', assignee: '' }, replyDraft: {}, replyAttach: {}, timers: [], lastSig: '', img: null };
+    const S = { notes: data.notes, sel: q.note || null, attach: [], drawMode: false, zoom: 'fit', filters: { status: new Set(RTCore.NOTE_STATUS), q: '', assignee: '' }, replyDraft: {}, replyAttach: {}, timers: [], lastSig: '', img: null,
+      guide: localStorage.getItem('rt_guide_sf') || '' }; // 安全框／遮罩（和影片頁分開記）
 
     const statusSel = isGuest ? RT.statusPill(frame.status)
       : `<select id="verStatus" title="這張圖的狀態">${RTCore.VERSION_STATUS.map((s) => `<option ${s === frame.status ? 'selected' : ''} ${s === '已核准' && !canManage ? 'disabled' : ''}>${s}</option>`).join('')}</select>`;
@@ -451,7 +452,7 @@
         <div class="rv-left" id="rvLeft">
           <div class="sf-info"><span class="mono">${esc(frame.frameDate)}</span><b class="ellipsis" title="${esc(frame.fileName)}">${esc(frame.fileName)}</b>${frame.remark ? `<span class="dim ellipsis">${esc(frame.remark)}</span>` : ''}<span class="sp"></span><span class="dim mono" id="imgSize"></span></div>
           <div class="stage sf-stage" id="stage">
-            <div class="sf-canvas" id="sfCanvas"><img id="sfImg" alt="" draggable="false"><canvas class="annot"></canvas><div class="wm hidden"></div></div>
+            <div class="sf-canvas" id="sfCanvas"><img id="sfImg" alt="" draggable="false"><canvas class="guides"></canvas><canvas class="annot"></canvas><div class="wm hidden"></div></div>
             <div class="loader" id="loader"><div class="box"><div class="dim">載入圖片中…</div></div></div>
           </div>
           <div class="drawbar">
@@ -468,6 +469,7 @@
             </span>
             <span class="dim" style="font-size:12px" id="drawHint"></span>` : ''}
             <span class="sp"></span>
+            <select id="guideSel" title="安全框 / 比例遮罩 (G)" style="height:28px">${RT.GUIDES.map((g) => `<option value="${g.id}" ${g.id === S.guide ? 'selected' : ''}>${g.label}</option>`).join('')}</select>
             <span class="row" style="gap:4px">
               <button class="btn sm" data-z="fit" title="符合視窗 (0)">適合</button>
               <button class="btn sm" data-z="1" title="原始大小 (1)">100%</button>
@@ -523,9 +525,23 @@
       Object.assign(cv.style, { width: w + 'px', height: h + 'px' });
       stage.classList.toggle('scroll', w > sw + 24 || h > sh + 24);
       annot.resize(w, h);
+      drawGuides(w, h);
       $('#zoomLbl').textContent = Math.round(scale * 100) + '%';
       updateOverlay();
     }
+    // 安全框／遮罩：放大很多時畫布解析度設上限（瀏覽器畫布有尺寸限制）
+    function drawGuides(w, h) {
+      const g = $('canvas.guides', cv), dpr = window.devicePixelRatio || 1;
+      const k = Math.min(dpr, 4096 / Math.max(w, h));
+      g.width = Math.max(1, Math.round(w * k)); g.height = Math.max(1, Math.round(h * k));
+      RT.drawGuides(g, S.guide);
+    }
+    function setGuide(id) {
+      S.guide = id; $('#guideSel').value = id;
+      localStorage.setItem('rt_guide_sf', id);
+      if (S.img) drawGuides(cv.offsetWidth, cv.offsetHeight);
+    }
+    $('#guideSel').onchange = (e) => setGuide(e.target.value);
     function setZoom(z) {
       const cx = stage.scrollLeft + stage.clientWidth / 2, cy = stage.scrollTop + stage.clientHeight / 2;
       const old = scale;
@@ -932,7 +948,7 @@
     if ($('#dlBtn')) $('#dlBtn').onclick = () => RT.downloadFrame(frame);
     function showHelp() {
       const rows = [['← / →', '上一張 / 下一張（同一天）'], ['↑ / ↓', '上一則 / 下一則註記'], ['D', '畫記模式'], ['Ctrl + Z / Ctrl + Shift + Z', '復原 / 重做畫記'],
-        ['0 / 1', '符合視窗 / 原始大小'], ['+ / −（或 Ctrl + 滾輪）', '放大 / 縮小'], ['C', '輸入註記'], ['Ctrl + Enter', '送出註記 / 回覆'], ['Esc', '結束畫記 / 取消選取']];
+        ['G', '切換安全框 / 遮罩'], ['0 / 1', '符合視窗 / 原始大小'], ['+ / −（或 Ctrl + 滾輪）', '放大 / 縮小'], ['C', '輸入註記'], ['Ctrl + Enter', '送出註記 / 回覆'], ['Esc', '結束畫記 / 取消選取']];
       RT.modal({ title: '快捷鍵', body: `<table class="table">${rows.map((r) => `<tr><td><span class="kbd">${esc(r[0])}</span></td><td>${esc(r[1])}</td></tr>`).join('')}</table>`, okText: null, cancelText: '關閉', noFocus: true });
     }
     $('#helpBtn').onclick = showHelp;
@@ -954,6 +970,7 @@
         case 'ArrowUp': handled(); if (list.length) { S.sel = null; selectNote(list[Math.max(0, i - 1)].id); } break;
         case 'ArrowDown': handled(); if (list.length) { S.sel = null; selectNote(list[i < 0 ? 0 : Math.min(list.length - 1, i + 1)].id); } break;
         case 'd': case 'D': handled(); setDrawMode(!S.drawMode); break;
+        case 'g': case 'G': { handled(); const ids = RT.GUIDES.map((x) => x.id); setGuide(ids[(ids.indexOf(S.guide) + 1) % ids.length]); break; }
         case '0': handled(); setZoom('fit'); break;
         case '1': handled(); setZoom(1); break;
         case '+': case '=': handled(); setZoom('+'); break;
